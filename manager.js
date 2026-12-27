@@ -48,7 +48,7 @@ function stopPreviews(){
 }
 async function refreshPreviews(){
  stopPreviews();
- if(!previews||hostPaused||document.hidden||$("#manager").hidden)return;
+ if(rtcMode||!previews||hostPaused||document.hidden||$("#manager").hidden)return;
  const controller=previewAbort=new AbortController();
  const cards=[...document.querySelectorAll("#cards canvas")].filter(c=>{
   const bounds=c.getBoundingClientRect();
@@ -98,7 +98,7 @@ function renderWindows(){
   try{localStorage.setItem("wl.compact",compact)}catch{}
   renderWindows()
  });
- button(actions,previews?"eye-off":"eye",previews?"隐藏画面":"显示画面",()=>{
+ if(!rtcMode)button(actions,previews?"eye-off":"eye",previews?"隐藏画面":"显示画面",()=>{
   previews=!previews;
   try{localStorage.setItem("wl.previews",previews)}catch{}
   renderWindows()
@@ -118,8 +118,8 @@ function renderWindows(){
   const item=button(card,null,labelFor(w),()=>selectWindow(w));
   item.replaceChildren();item.className="item";
   const preview=el("div");preview.className="preview";
-  if(w.preview!==false){
-   const canvas=(previews&&previous.get(w.id)?.querySelector("canvas"))||el("canvas");
+  if(previews&&w.preview!==false){
+   const canvas=previous.get(w.id)?.querySelector("canvas")||el("canvas");
    if(canvas.dataset.id)preview.dataset.loaded=canvas.parentElement.dataset.loaded||"";
    canvas.dataset.id=w.id;preview.append(canvas);
   }else{
@@ -221,7 +221,7 @@ function receiveCatalog(msg){
  points.clear();gesture=null;pendingFrame=false;clearTimeout(frameTimer);paused=false;
  image.width=ink.width=0;info=null;bar.replaceChildren();hide();
  if(!w){main.classList.remove("loading");showLibrary();return}
- info={...w,control:msg.control,files:msg.files};
+ info={...w,control:msg.control,files:!rtcMode&&msg.files};
  recent=[w.key,...recent.filter(k=>k!==w.key)].slice(0,50);
  saveKeys("recent",recent);
  const saved=views.get(w.id);

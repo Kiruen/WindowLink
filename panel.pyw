@@ -104,7 +104,7 @@ def application_windows(*, sizes=False):
         if USER.IsWindowVisible(hwnd) and pid.value != os.getpid():
             text = c.create_unicode_buffer(512)
             USER.GetWindowTextW(hwnd, text, len(text))
-            if text.value and text.value != "Program Manager":
+            if text.value and text.value not in ("Program Manager", "WeaselPanel"):
                 desktop_label = ""
                 if sizes:
                     minimized = bool(USER.IsIconic(hwnd))
@@ -281,6 +281,8 @@ class Panel:
         return var
 
     def log(self,message):
+        if getattr(self,"console",None):
+            self.console.note = message
         self.logbox.configure(state="normal")
         self.logbox.insert("end",time.strftime("%H:%M:%S  ")+message+"\n")
         self.logbox.see("end")
@@ -456,8 +458,8 @@ class Panel:
             return self.log("窗口已改变，请重新选择")
         await self.serve(local, peer, grants, full, details[1], lan=is_lan)
 
-    async def serve(self, local, peer, grants, full, label, *, lan=False):
-        share = self.active = Share(local,peer,self.control.get(),
+    async def serve(self, local, peer, grants, full, label, *, lan=False, session=None):
+        share = self.active = session or Share(local,peer,self.control.get(),
                                      self.folder,self.durations[self.lifetime.get()],lan=lan)
         share.protect = self.protect.get()
         share.clipboard = self.clipboard.get()
@@ -639,6 +641,12 @@ class Panel:
             self.quit()
 
     def show(self):
+        if getattr(self,"console",None):
+            self.console.show()
+        else:
+            self.show_classic()
+
+    def show_classic(self):
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
@@ -683,13 +691,20 @@ class Panel:
         await self.serve(local, peer, grants, True, "完整桌面 + 应用窗口 · 可操作")
 
     async def run(self, share_with=None):
+        from console_bridge import Console, binary
+        self.console = None
+        if binary() and "--classic" not in sys.argv:
+            self.root.withdraw()
+            self.console = Console(self, sys.modules[__name__])
+            if not share_with or "--show" in sys.argv:
+                self.console.show()
         tray_thread = Thread(target=self.start_tray, name="WindowLink tray", daemon=True)
         tray_thread.start()
         if share_with:
             self.task(self.start_paired(*share_with))
             if Path(ADB).exists():
                 self.task(self.devices())
-        else:
+        elif not self.console:
             self.task(self.refresh())
         try:
             while not self.closed:
@@ -703,6 +718,8 @@ class Panel:
                 if wake and kernel.WaitForSingleObject(wake, 0) == 0:
                     self.show()
                 await asyncio.sleep(.025)
+            if self.console:
+                await self.console.shutdown()
             await asyncio.gather(*self.running,return_exceptions=True)
         finally:
             self.tray.stop()
@@ -721,15 +738,19 @@ if __name__ == "__main__":
     ], format="%(asctime)s %(levelname)s %(message)s")
 
     parser = argparse.ArgumentParser()
+    parser.add_argument("--classic",action="store_true")
+    parser.add_argument("--dev-console",action="store_true")
+    parser.add_argument("--show",action="store_true",help="Open the console even when starting a paired share")
     parser.add_argument("--share-with", nargs=2, metavar=("TAILSCALE_IP", "PEER_IP"),
                         help="Start an unlimited desktop and window share with this trusted Tailscale peer")
     args = parser.parse_args()
     kernel = c.windll.kernel32
     kernel.CreateEventW.restype = c.c_void_p
-    handle = kernel.CreateEventW(None, False, False, "Local\\WindowLink.ShowPanel")
+    event_name = "Local\\WindowLink.ShowPanel" + (".Dev" if args.dev_console else "")
+    handle = kernel.CreateEventW(None, False, False, event_name)
     exists = kernel.GetLastError() == 183
     wake = c.c_void_p(handle)
-    if handle and exists and not args.share_with:
+    if handle and exists:
         kernel.SetEvent(wake)
     else:
         asyncio.run(Panel().run(args.share_with))

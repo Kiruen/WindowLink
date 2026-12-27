@@ -2,9 +2,9 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
 <title>Window Link</title><link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/manager.css">
-<script defer src="/icons.js"></script><script defer src="/manager.js"></script><script defer src="/app.js"></script></head>
+<script defer src="/icons.js"></script><script defer src="/manager.js"></script><script defer src="/rtc.js"></script><script defer src="/app.js"></script></head>
 <body>
-<header><button id="browse" title="窗口列表" aria-label="窗口列表" disabled><i data-lucide="panels-top-left"></i></button><strong>Window Link</strong><div id="tabs"></div><button id="previous" title="切回上个窗口" aria-label="切回上个窗口" hidden><i data-lucide="arrow-left-right"></i></button><span id="state">正在连接</span><small id="stats"></small><button id="end" title="断开连接" aria-label="断开连接"><i data-lucide="phone-off"></i></button></header>
+<header><button id="browse" title="窗口列表" aria-label="窗口列表" disabled><i data-lucide="panels-top-left"></i></button><strong>Window Link</strong><div id="tabs"></div><button id="previous" title="切回上个窗口" aria-label="切回上个窗口" hidden><i data-lucide="arrow-left-right"></i></button><span id="state">正在连接</span><small id="route" hidden></small><small id="stats"></small><button id="end" title="断开连接" aria-label="断开连接"><i data-lucide="phone-off"></i></button></header>
 <div id="manager" hidden>
  <div class="library">
   <div class="line"><h1>我的窗口 <span id="total"></span></h1><button id="return" aria-label="返回当前窗口" title="返回当前窗口" hidden><i data-lucide="x"></i></button></div>

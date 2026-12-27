@@ -9,6 +9,9 @@ import java.util.Map;
 final class RemoteView extends View {
     final MainActivity app;
     final RectF rect=new RectF();
+    final RectF videoRect=new RectF();
+    final Matrix transform=new Matrix();
+    int textureWidth,textureHeight;
     final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
     final ScaleGestureDetector zoom;
     final GestureDetector clicks;
@@ -41,7 +44,9 @@ final class RemoteView extends View {
         pointer.setStrokeWidth(2);
         video=new TextureView(app);
         video.setSurfaceTextureListener(new TextureView.SurfaceTextureListener(){
-            public void onSurfaceTextureAvailable(SurfaceTexture texture,int w,int h){app.startVideo();}
+            public void onSurfaceTextureAvailable(SurfaceTexture texture,int w,int h){
+                videoRect.setEmpty();app.startVideo();
+            }
             public void onSurfaceTextureSizeChanged(SurfaceTexture texture,int w,int h){invalidate();}
             public boolean onSurfaceTextureDestroyed(SurfaceTexture texture){app.stopVideo();return true;}
             public void onSurfaceTextureUpdated(SurfaceTexture texture){
@@ -134,9 +139,12 @@ final class RemoteView extends View {
         float left=(getWidth()-w)/2+dx,top=(getHeight()-h)/2+dy;
         rect.set(left,top,left+w,top+h);
         if(videoShown){
-            Matrix matrix=new Matrix();
-            matrix.setRectToRect(new RectF(0,0,getWidth(),getHeight()),rect,Matrix.ScaleToFit.FILL);
-            video.setTransform(matrix);
+            if(!rect.equals(videoRect)||textureWidth!=getWidth()||textureHeight!=getHeight()){
+                videoRect.set(rect);
+                textureWidth=getWidth();textureHeight=getHeight();
+                transform.setRectToRect(new RectF(0,0,textureWidth,textureHeight),rect,Matrix.ScaleToFit.FILL);
+                video.setTransform(transform);
+            }
         }else{
             canvas.drawColor(0xff090c0c);
             if(bitmap!=null)canvas.drawBitmap(bitmap,null,rect,paint);

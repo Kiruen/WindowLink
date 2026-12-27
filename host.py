@@ -84,9 +84,10 @@ class Window:
         # An ephemeral capture must never restore or activate an idle window.
         probe = Window(self.hwnd, self.pid, self.title, self.app)
         try:
-            async with asyncio.timeout(2):
+            async def read_preview():
                 await probe.start(False)
                 return await probe.frame(65, (384, 240))
+            return await asyncio.wait_for(read_preview(), 2)
         finally:
             await probe.stop()
 
@@ -196,6 +197,11 @@ class Share:
         await self.start_many([Window(hwnd, pid, "共享窗口", "Windows")], restore, port)
 
     async def start_many(self, windows, restore=True, port=21129):
+        await self.bind_windows(windows, restore)
+        await self.listen(port)
+        self.watcher = asyncio.create_task(self.watch())
+
+    async def bind_windows(self, windows, restore):
         if not windows or len({w.hwnd for w in windows}) != len(windows):
             raise ValueError("请选择不同的窗口")
         self.windows = {w.id: w for w in windows}
@@ -206,6 +212,8 @@ class Share:
             await self.refresh_targets()
         elif len(windows) == 1:
             self.active = windows[0]
+
+    async def listen(self, port):
         self.authority = f"{self.local}:{port}"
         self.origin = ("https://" if self.lan else "http://") + self.authority
         tls, pin = None, ""
@@ -216,7 +224,7 @@ class Share:
         self.link = self.origin + "/#" + self.token + pin
         app = web.Application(middlewares=[self.guard], client_max_size=LIMIT)
         for url, file in [("/", "index.html"), ("/app.js", "app.js"), ("/app.css", "app.css"),
-                          ("/manager.js", "manager.js"), ("/manager.css", "manager.css"),
+                          ("/manager.js", "manager.js"), ("/manager.css", "manager.css"), ("/rtc.js","rtc.js"),
                           ("/icons.js", "node_modules/lucide/dist/umd/lucide.min.js")]:
             async def asset(request, filename=file):
                 return web.FileResponse(ROOT / filename)
@@ -229,12 +237,12 @@ class Share:
         self.runner = web.AppRunner(app, access_log=None, shutdown_timeout=8)
         await self.runner.setup()
         await web.TCPSite(self.runner, self.local, port, ssl_context=tls).start()
-        self.watcher = asyncio.create_task(self.watch())
 
     async def stop(self):
         self.done.set()
         if hasattr(self, "watcher"):
             self.watcher.cancel()
+            await asyncio.gather(self.watcher,return_exceptions=True)
         if self.media_owner is not None:
             await self.media_owner.close()
         if self.connection is not None:
@@ -427,6 +435,9 @@ class Share:
             raise web.HTTPForbidden()
         ws = web.WebSocketResponse(heartbeat=6, timeout=1, max_msg_size=8192)
         await ws.prepare(req)
+        return await self.serve_session(ws, req.headers.get("X-WindowLink-Cursor") == "1")
+
+    async def serve_session(self, ws, cursor=False):
         try:
             hello = await ws.receive(timeout=8)
         except asyncio.TimeoutError:
@@ -457,7 +468,7 @@ class Share:
                 self.pair_path.write_bytes(hashlib.sha256(paired.encode()).digest())
                 await ws.send_json(dict(paired=paired))
             await self.catalog(ws)
-            if (native or video_requested) and req.headers.get("X-WindowLink-Cursor") == "1":
+            if (native or video_requested) and cursor:
                 desktops = [w for w in self.windows.values() if hasattr(w, "cursor_position")]
                 if desktops:
                     for desktop in desktops:
@@ -468,7 +479,10 @@ class Share:
                     break
                 data = json.loads(msg.data)
                 op = data["op"]
-                if op == "ping":
+                if op == "route" and getattr(self,"rtc",False):
+                    if data.get("path") in ("direct","relay"):
+                        self.route=data["path"]
+                elif op == "ping":
                     await ws.send_json(dict(pong=data["t"], mediaDelay=self.media_delay, protected=bool(self.active and
                                             self.protected(self.active)), paused=self.paused))
                 elif op == "videoStats" and self.media_ticket and not self.video_reports.full():

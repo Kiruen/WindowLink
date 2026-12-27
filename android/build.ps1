@@ -25,10 +25,14 @@ foreach($dep in $deps.Keys) {
     $jars+=$jar
 }
 $out="target/android-"+[guid]::NewGuid().ToString("N")
-New-Item -ItemType Directory -Force "$out/res/drawable","$out/classes","$out/dex" | Out-Null
+New-Item -ItemType Directory -Force "$out/res/drawable","$out/classes","$out/dex","$out/assets/rtc" | Out-Null
+foreach($asset in 'index.html','app.css','manager.css','rtc.js','app.js','manager.js') {
+    Copy-Item -LiteralPath $asset -Destination "$out/assets/rtc/$asset"
+}
+Copy-Item -LiteralPath 'node_modules/lucide/dist/umd/lucide.min.js' -Destination "$out/assets/rtc/icons.js"
 RunTool node android/icons.cjs "$out/res/drawable"
 RunTool "$tools/aapt2.exe" compile --dir "$out/res" -o "$out/res.zip"
-RunTool "$tools/aapt2.exe" link -I $android --manifest android/AndroidManifest.xml --java "$out/src" -o "$out/base.apk" "$out/res.zip"
+RunTool "$tools/aapt2.exe" link -I $android -A "$out/assets" --manifest android/AndroidManifest.xml --java "$out/src" -o "$out/base.apk" "$out/res.zip"
 $src=Get-ChildItem android/src,"$out/src" -Filter *.java -Recurse | ForEach-Object FullName
 RunTool javac -encoding UTF-8 --release 11 -classpath (($jars+@($android))-join ';') -d "$out/classes" @src
 RunTool jar cf "$out/main.jar" -C "$out/classes" .

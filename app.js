@@ -1,9 +1,12 @@
 "use strict";
 const $ = s => document.querySelector(s), el = name => document.createElement(name);
 const main=$("main"), image=$("#image"), ink=$("#ink"), pen=ink.getContext("2d"), surface=$("#surface"), bar=$("nav"), panel=$("aside"), section=$("section"), state=$("#state");
-const token=location.hash.slice(1).split(".")[0];
+const rtcMode=location.hash.startsWith("#wlrtc:");
+const invitation=rtcMode?RtcSession.invitation(location.hash.slice(1)):null;
+const token=rtcMode?invitation?.token:location.hash.slice(1).split(".")[0];
+if(rtcMode)previews=false;
 let lastResponse=0, established=false;
-history.replaceState(null,"","/");
+history.replaceState(null,"",location.pathname);
 let ws, info, closing=false, retries=0, paused=false, frames=0, start=0, ping=0, quality=77, rate=20;
 let mode="tap", zoom=1, dx=0, dy=0, fit="fit", pointer, gesture, pinch, locked=false, recording, noticeTimer;
 const points=new Map(), clamp=(x,min,max)=>Math.max(min,Math.min(max,x));
@@ -26,12 +29,26 @@ function next(){
   pendingFrame=true;send("frame",{q:quality})
  }
 }
+function showRoute(path){
+ const tag=$("#route");
+ tag.hidden=!path;tag.dataset.path=path;
+ tag.textContent=({direct:"直连",relay:"中继",tail:"Tailscale",lan:"局域网"})[path]||"";
+}
 function connect(){
- if(!token){state.textContent="需要邀请链接";return}
+ if(!token){state.textContent=rtcMode?"独立邀请无效":"需要邀请链接";return}
+ if(rtcMode&&(!window.RTCPeerConnection||!crypto.subtle)){state.textContent="当前浏览器不支持此连接";return}
+ if(ws||closing)return;
  clearTimeout(reconnectTimer);
- const socket=ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/session");
+ $("#retry").hidden=true;
+ const socket=ws=rtcMode?new RtcSession(invitation,showRoute):
+   new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/session");
  lastResponse=performance.now();
- socket.onopen=()=>socket.send(token);
+ socket.onopen=()=>{
+  if(socket!==ws)return;
+  lastResponse=performance.now();
+  if(!rtcMode)showRoute(location.protocol==="https:"?"lan":"tail");
+  socket.send(token);
+ };
  socket.onmessage=async e=>{
   if(socket!==ws)return;
   lastResponse=performance.now();
@@ -77,11 +94,12 @@ function connect(){
  };
  function lost(code){
   if(socket!==ws)return;
-  ws=null;
+  ws=null;showRoute("");
   resetCatalog();
   info=null;points.clear();gesture=null;panel.hidden=true;
   state.textContent="已断开";$("#stats").textContent="";bar.replaceChildren();
   image.getContext("2d").clearRect(0,0,image.width,image.height);
+  if(closing){state.textContent="已结束";return}
   if(code===4003||code===4009&&!established){
    established=false;state.textContent=code===4009?"已有会话":"邀请已失效";return
   }
@@ -89,14 +107,23 @@ function connect(){
    state.textContent="正在重连";
    reconnectTimer=setTimeout(connect,Math.min(document.hidden?15000:2500,400*2**Math.min(6,retries++)));
   }
-  else if(!closing)$("#retry").hidden=false;
+  else if(!closing){
+   if(rtcMode&&code===4012)state.textContent="中继不可用";
+   if(rtcMode&&code===4001)state.textContent="主机未上线";
+   $("#retry").hidden=false;
+  }
  }
  socket.onclose=e=>lost(e.code);
  socket.expire=()=>{lost(1006);socket.close()};
 }
 window.addEventListener("online",()=>{if(!closing&&established&&!ws)connect()});
+if(rtcMode){
+ window.addEventListener("offline",()=>ws?.expire());
+ window.addEventListener("pagehide",()=>{closing=true;clearTimeout(reconnectTimer);ws?.close()});
+ window.addEventListener("pageshow",event=>{if(event.persisted){closing=false;connect()}});
+}
 setInterval(()=>{
- if(ws&&!document.hidden&&performance.now()-lastResponse>10000){ws.expire();return}
+ if(ws&&(!rtcMode||ws.readyState===1)&&!document.hidden&&performance.now()-lastResponse>10000){ws.expire();return}
  if(!windows.length)return;
  send("ping",{t:performance.now()});
  if(deadline&&!expiryWarning&&deadline-Date.now()<60000){expiryWarning=true;notify("共享将在一分钟内结束")}
@@ -282,6 +309,7 @@ function record(){
  recording.start();const current=recording;setTimeout(()=>{if(current.state!=="inactive")current.stop()},120000);hide();notify("录制中")
 }
 async function files(){
+ if(rtcMode)return;
  open("共享目录");
  const headers={Authorization:"Bearer "+token};
  async function load(file="",upload){

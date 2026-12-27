@@ -6,3 +6,4 @@ pyperclip==1.11.0
 cryptography>=44
 pystray==0.19.5
 pyvda==0.6.0
+aiortc>=1.18,<2

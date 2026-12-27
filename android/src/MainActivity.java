@@ -38,6 +38,9 @@ public final class MainActivity extends Activity {
     LinearLayout root,header,body,grid;
     LinearLayout desktopEntries;
     FrameLayout viewport;
+    final PhoneAssist phoneAssist = new PhoneAssist(this);
+    RtcViewer rtc;
+    AlertDialog signalPrompt;
     RemoteView surface;
     final Transfers transfers=new Transfers(this);
     final ArrayList<String> history=new ArrayList<>();
@@ -121,10 +124,52 @@ public final class MainActivity extends Activity {
         String link=intent.getStringExtra("invitation");
         if(link!=null)accept(link);
     }
+    private void confirmRtc(URI signal, String link){
+        if(root.getChildCount()==0) home("未连接");
+        signalPrompt=new AlertDialog.Builder(this).setTitle("连接 WebRTC 设备？")
+            .setMessage("信令服务器：" + signal.getRawAuthority())
+            .setNegativeButton("取消",null)
+            .setPositiveButton("连接",(d,i)->{
+                phoneAssist.stop();
+                disconnect();
+                clear();
+                library=true;
+                tool(header,R.drawable.back,"断开并返回",this::closeRtc);
+                add(header,text("WebRTC",16,FG),WRAP,MATCH,0);
+                add(header,text(signal.getRawAuthority(),13,MUTED),0,MATCH,1);
+                try{
+                    rtc=new RtcViewer(this,signal);
+                    add(body,rtc,MATCH,0,1);
+                    rtc.start(link);
+                }catch(RuntimeException unavailable){
+                    releaseRtc();
+                    home("无法启动系统 WebView");
+                }
+            }).show();
+        signalPrompt.setOnDismissListener(dialog->{if(signalPrompt==dialog)signalPrompt=null;});
+    }
+    private void releaseRtc(){
+        RtcViewer viewer=rtc;
+        rtc=null;
+        if(viewer!=null)viewer.release();
+    }
+    void closeRtc(){
+        releaseRtc();
+        home("已断开");
+    }
     void accept(String link){
-        if(link.isEmpty()){home("未连接");return;}
+        if(signalPrompt!=null)signalPrompt.dismiss();
+        link=link.trim();
+        if(link.isEmpty()){
+            if(rtc==null&&!connected)home("未连接");
+            return;
+        }
         try{
-            URI uri=new URI(link.trim());
+            if(link.startsWith(RtcViewer.PREFIX)){
+                confirmRtc(RtcViewer.signalOrigin(link),link);
+                return;
+            }
+            URI uri=new URI(link);
             String host=uri.getHost(),secret=uri.getFragment();
             if(host==null||uri.getPort()!=21129||uri.getUserInfo()!=null||secret==null)
                 throw new IllegalArgumentException();
@@ -139,11 +184,15 @@ public final class MainActivity extends Activity {
                 if(subnet<64||subnet>127)throw new IllegalArgumentException();
                 transport=baseClient;
             }
+            phoneAssist.stop();
             disconnect();client=transport;origin=uri.getScheme()+"://"+host+":21129";token=secret;
             metered=getSystemService(ConnectivityManager.class).isActiveNetworkMetered();
             if(autoVideo)setTier(metered?3:1);
             attempts=0;stopped=false;connect();
-        }catch(Exception invalid){home("邀请链接无效");}
+        }catch(Exception invalid){
+            if(rtc!=null||connected||socket!=null)toast("邀请链接无效");
+            else home("邀请链接无效");
+        }
     }
     void home(String status){
         homeScreen.show(status);
@@ -166,7 +215,9 @@ public final class MainActivity extends Activity {
                 ui.post(()->{
                     if(socket!=s||!pending.isEmpty())return;
                     waiting=false;
-                    if(!library&&decoded!=null&&!surface.videoShown){surface.bitmap=decoded;surface.invalidate();}
+                    if(!library&&!hostPaused&&!freeze&&decoded!=null&&!surface.videoShown){
+                        surface.bitmap=decoded;surface.invalidate();
+                    }
                     ui.postDelayed(MainActivity.this::frame,metered?140:45);
                 });
             }
@@ -210,6 +261,7 @@ public final class MainActivity extends Activity {
     }
     final Runnable retry=()->{if(socket==null&&!stopped)connect();};
     void disconnect(){
+        releaseRtc();
         ui.removeCallbacks(retry);stopped=true;connected=false;waiting=false;reconnecting=false;
         stopVideo();
         mediaTicket=resumeKey="";hostPaused=false;
@@ -237,7 +289,7 @@ public final class MainActivity extends Activity {
         if(control&&!covered&&!freeze&&!library&&pending.isEmpty()&&surface.hasFrame())send(op,kv);
     }
     void frame(){
-        if(!visible||library||freeze||!connected||waiting||!pending.isEmpty()||surface.videoShown)return;
+        if(!visible||library||freeze||hostPaused||!connected||waiting||!pending.isEmpty()||surface.videoShown)return;
         if(player!=null&&(surface.bitmap!=null||SystemClock.elapsedRealtime()-lastVideoFrame<700))return;
         waiting=true;send("frame","q",metered?Math.min(quality,55):quality,"maxEdge",metered?768:1440);
     }
@@ -275,7 +327,7 @@ public final class MainActivity extends Activity {
         return intervalCount==0?0:intervals[(intervalCount*p-1)/100];
     }
     void videoFailed(){
-        if(recoveryStart==0)recoveryStart=SystemClock.elapsedRealtime();
+        if(recoveryStart==0)recoveryStart=previousTexture!=0?previousTexture:SystemClock.elapsedRealtime();
         surface.retainFrame();
         stopVideo();
         videoFailures=Math.min(5,videoFailures+1);
@@ -321,7 +373,8 @@ public final class MainActivity extends Activity {
                 Arrays.sort(intervals,0,intervalCount);
                 send("videoStats","codec",player.codecName,"frames",player.rendered,
                      "bytes",player.receivedBytes,"rtt",delay,"tier",tier,"gap",maxVideoGap,
-                     "stream",streamNumber,"shown",textureFrames,"first",firstFrameMs,
+                     "stream",streamNumber,"shown",textureFrames,"first",firstFrameMs,"skipped",player.skipped,
+                     "encoder",player.encoder,"capture",player.capture,
                      "p50",percentile(50),"p95",percentile(95),"recovery",recoveredMs,"clock",now);
                 intervalCount=0;recoveredMs=0;
                 maxVideoGap=0;
@@ -362,12 +415,16 @@ public final class MainActivity extends Activity {
                 if(data.has("pong")){
                     lastPong=SystemClock.elapsedRealtime();
                     delay=lastPong-data.optLong("pong");
+                    boolean wasPaused=hostPaused;
                     hostPaused=data.optBoolean("paused");
                     if(hostPaused){
                         surface.setCursor(-1,-1);
                         stopVideo();
                         surface.bitmap=null;surface.invalidate();
-                    }else startVideo();
+                    }else{
+                        startVideo();
+                        if(wasPaused){waiting=false;frame();}
+                    }
                     if(autoVideo&&!hostPaused&&!library&&player!=null&&surface.videoShown)
                         adaptVideo(data.optLong("mediaDelay"));
                 }
@@ -378,7 +435,7 @@ public final class MainActivity extends Activity {
                 return;
             }
             if(data.optBoolean("paused")){
-                waiting=false;surface.bitmap=null;surface.invalidate();ui.postDelayed(this::frame,800);return;
+                hostPaused=true;waiting=false;stopVideo();surface.bitmap=null;surface.invalidate();return;
             }
             JSONArray list=data.getJSONArray("windows");
             boolean first=!connected;
@@ -422,6 +479,7 @@ public final class MainActivity extends Activity {
                 if(!current.equals(id))previous=current;
                 stopVideo();
                 videoFailures=0;videoRetryAt=0;
+                if(!id.equals(current)&&recoveryStart==0)previousTexture=0;
                 current=id;surface.bitmap=null;
                 JSONObject w=windows.get(id);
                 surface.setCursor(-1,-1);
@@ -942,6 +1000,7 @@ public final class MainActivity extends Activity {
         super.onConfigurationChanged(c);if(connected){if(library)renderGrid();else viewer();}
     }
     @Override public void onBackPressed(){
+        if(rtc!=null){closeRtc();return;}
         if(connected&&!library)showLibrary();else moveTaskToBack(true);
     }
     @Override public boolean dispatchKeyEvent(KeyEvent event){
@@ -1008,9 +1067,17 @@ public final class MainActivity extends Activity {
     }
     @Override public void onStart(){
         super.onStart();visible=true;
+        if(rtc!=null)rtc.onResume();
         if(connected){frame();preview();startVideo();}
         else if(reconnecting&&socket==null){ui.removeCallbacks(retry);retry.run();}
     }
-    @Override public void onStop(){super.onStop();visible=isInPictureInPictureMode();if(!visible)stopVideo();}
-    @Override public void onDestroy(){disconnect();ui.removeCallbacksAndMessages(null);client.dispatcher().cancelAll();super.onDestroy();}
+    @Override public void onStop(){
+        super.onStop();visible=isInPictureInPictureMode();
+        if(!visible&&rtc!=null)rtc.onPause();
+        if(!visible){previousTexture=0;stopVideo();}
+    }
+    @Override public void onDestroy(){
+        if(signalPrompt!=null)signalPrompt.dismiss();
+        phoneAssist.stop();disconnect();ui.removeCallbacksAndMessages(null);client.dispatcher().cancelAll();super.onDestroy();
+    }
 }

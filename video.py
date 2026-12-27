@@ -65,13 +65,13 @@ async def tags(reader):
             yield bytes([kind]) + data[5:]
 
 
-async def feed(proc, target, fps, alive):
+async def feed(proc, target, fps, alive, resync):
     last = None
     sent = time.monotonic()
     warmup = fps
     while alive():
         start = time.monotonic()
-        force = bool(warmup) or start - sent >= .20
+        force = bool(warmup) or resync.is_set() or start - sent >= .20
         if getattr(target, "native_changes", False):
             raw = await target.changed_frame(force)
             fingerprint = None
@@ -105,12 +105,17 @@ def command(path, target, capture, encoder, w, h, fps, kbps):
         filters.append(f"fps={fps}")
     filters.extend([f"scale={w}:{h}:flags=fast_bilinear", "format=nv12" if encoder != "libx264" else "format=yuv420p"])
     options = ENCODERS[encoder]
-    if encoder == "libx264" and target.hwnd < 0 and fps == 30:
-        options = ["-preset","veryfast","-tune","zerolatency","-x264-params","qpmax=30:ipratio=1.0"]
+    gop = max(8, fps // 2)
+    rate = ["-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps//2}k"]
+    if encoder == "libx264" and fps == 30:
+        # A busy neighbour must not change quantization on stationary glyphs.
+        # Fixed QP is a quality target, not a bitrate cap. Metered tiers keep VBV.
+        options = ["-preset", "veryfast", "-tune", "zerolatency",
+                   "-x264-params", "qp=30:ipratio=1.0:scenecut=0"]
+        gop, rate = fps, []
     return [path, "-hide_banner", "-loglevel", "error", "-nostats", "-filter_threads", "2",
             *input_args, "-an", "-vf", ",".join(filters), "-fps_mode", "passthrough",
-            "-c:v", encoder, *options, "-bf", "0", "-g", str(max(8, fps // 2)),
-            "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps//2}k",
+            "-c:v", encoder, *options, "-bf", "0", "-g", str(gop), *rate,
             "-flush_packets", "1", "-flvflags", "no_duration_filesize", "-f", "flv", "pipe:1"]
 
 
@@ -134,10 +139,9 @@ async def stream(ws, target, tier, alive, start, stats, feedback):
     w, h, fps, kbps = profile(target.w, target.h, tier)
     sources = target.video_sources()
     override = os.getenv("WINDOWLINK_ENCODER")
-    # At 720p/2.5 Mbps, AMF's periodic quality swings were visible on static
-    # text beside a scrolling window. Keep the short GOP for fast resync.
+    # Use the same stable-text profile for app tabs and whole monitors.
     codecs = list(ENCODERS)
-    if target.hwnd < 0 and tier == 1:
+    if tier == 1:
         codecs.remove("libx264")
         codecs.insert(0,"libx264")
     key = (path, target.hwnd < 0, tuple(sources), tier, override)
@@ -160,7 +164,8 @@ async def stream(ws, target, tier, alive, start, stats, feedback):
             *args, stdin=subprocess.PIPE if source == "raw" else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, limit=65536,
             creationflags=subprocess.CREATE_NO_WINDOW)
-        feeder = asyncio.create_task(feed(proc, target, fps, alive)) if source == "raw" else None
+        resync = asyncio.Event()
+        feeder = asyncio.create_task(feed(proc, target, fps, alive, resync)) if source == "raw" else None
         errors = asyncio.create_task(proc.stderr.read())
         credits, sent = asyncio.Semaphore(INFLIGHT), deque()
         ack = None
@@ -177,13 +182,15 @@ async def stream(ws, target, tier, alive, start, stats, feedback):
                 PREFERRED[key] = source, codec
             LOG.debug("Video started: %s/%s", source, codec)
             announced = True
-            await start(dict(width=w, height=h, fps=fps, bitrate=kbps, encoder=codec, capture=source))
+            fixed = codec == "libx264" and tier == 1
+            await start(dict(width=w, height=h, fps=fps, bitrate=0 if fixed else kbps,
+                             encoder=codec, capture=source, qp=30 if fixed else None))
             await ws.send_bytes(config)
             timings = {key: deque(maxlen=2048) for key in ("ack", "queue", "output")}
             ack = asyncio.create_task(ack_frames(ws, credits, sent, feedback, timings))
             queue = asyncio.Queue(maxsize=max(5, fps // 3))
             queue.put_nowait((time.monotonic(), first))
-            reader = asyncio.create_task(read_frames(packets, queue, alive, stats, timings))
+            reader = asyncio.create_task(read_frames(packets, queue, alive, stats, timings, resync))
             sender = asyncio.create_task(send_frames(ws, queue, credits, sent, alive, stats, timings))
             try:
                 completed, _ = await asyncio.wait((sender, ack, reader), return_when=asyncio.FIRST_COMPLETED)
@@ -227,7 +234,7 @@ async def stream(ws, target, tier, alive, start, stats, feedback):
     raise RuntimeError("No compatible video encoder")
 
 
-async def read_frames(packets, queue, alive, stats, timings):
+async def read_frames(packets, queue, alive, stats, timings, request=None):
     # Keep draining FFmpeg during a network stall. Only a keyframe can restart
     # the prediction chain after a discarded delta frame.
     resync = False
@@ -246,6 +253,13 @@ async def read_frames(packets, queue, alive, stats, timings):
             while not queue.empty():
                 queue.get_nowait()
             resync = packet[0] != 2
+            if request is not None:
+                # A static raw source normally sends 5 fps; don't wait six
+                # seconds for the next decodable frame after a full queue.
+                if resync:
+                    request.set()
+                else:
+                    request.clear()
         if resync:
             stats["dropped"] += 1
         else:

@@ -25,7 +25,7 @@ final class AvcPlayer extends WebSocketListener {
     volatile String codecName = "";
     volatile String encoder = "", capture = "";
     volatile int width, height;
-    volatile long rendered, receivedBytes;
+    volatile long rendered, receivedBytes, skipped;
     private int nalLength;
     private int fps=30;
     private long presentationUs;
@@ -124,11 +124,19 @@ final class AvcPlayer extends WebSocketListener {
                 presentationUs += 1000000L/fps;
                 decoder.queueInputBuffer(index, 0, input.position(), presentationUs,
                     packet[0] == 2 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
-                socket.send("ack");
+                if (!socket.send("ack")) { fail(); return; }
             }
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-            int index;
-            while ((index = decoder.dequeueOutputBuffer(info, 0)) >= 0) {
+            // Decode every reference, but never present a burst of stale frames
+            // in the same display interval after network or decoder congestion.
+            int index = decoder.dequeueOutputBuffer(info, 0);
+            if (index >= 0) {
+                int newer;
+                while ((newer = decoder.dequeueOutputBuffer(info, 0)) >= 0) {
+                    decoder.releaseOutputBuffer(index, false);
+                    skipped++;
+                    index = newer;
+                }
                 decoder.releaseOutputBuffer(index, true);
                 rendered++;
                 if(rendered==1){
@@ -158,9 +166,12 @@ final class AvcPlayer extends WebSocketListener {
         closed = true;
         socket.cancel();
         worker.post(() -> {
-            if (decoder != null) decoder.release();
-            output.release();
-            thread.quitSafely();
+            try {
+                if (decoder != null) decoder.release();
+            } finally {
+                output.release();
+                thread.quitSafely();
+            }
         });
     }
 }

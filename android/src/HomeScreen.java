@@ -48,7 +48,23 @@ final class HomeScreen {
         content.setFocusableInTouchMode(true);
         scroll.addView(content);
         app.add(app.body, scroll, MATCH, 0, 1);
-        if (!devices) connection(content);
+        if (!devices) {
+            heading(content, "共享本机", "ADB");
+            TextView mode = app.text("", 13, MUTED);
+            mode.setSingleLine(false);
+            mode.setMaxLines(2);
+            mode.setPadding(0, 0, app.dp(6), 0);
+            TextView toggle = app.tab("接受电脑协助", false, app.phoneAssist::toggle);
+            toggle.setMinWidth(app.dp(120));
+            app.rounded(toggle, BLUE_BG);
+            LinearLayout actions = app.row(false);
+            app.add(actions, mode, 0, MATCH, 1);
+            app.add(actions, toggle, WRAP, MATCH, 0);
+            app.phoneAssist.attach(mode, toggle);
+            app.add(content, actions, MATCH, app.dp(46), 0);
+            app.add(content, new View(app), MATCH, app.dp(15), 0);
+            connection(content);
+        }
         paired(content);
         content.requestFocus();
 
@@ -111,7 +127,7 @@ final class HomeScreen {
         invite = new EditText(app);
         invite.setTextSize(15);
         invite.setSingleLine(true);
-        invite.setHint("从电脑获取邀请链接");
+        invite.setHint("粘贴邀请链接");
         invite.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         invite.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         invite.setBackgroundColor(android.graphics.Color.TRANSPARENT);
