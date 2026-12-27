@@ -1,0 +1,7 @@
+{
+  "name": "windowlink",
+  "private": true,
+  "dependencies": {
+    "lucide": "0.468.0"
+  }
+}

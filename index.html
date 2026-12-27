@@ -1,0 +1,24 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<title>Window Link</title><link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/manager.css">
+<script defer src="/icons.js"></script><script defer src="/manager.js"></script><script defer src="/app.js"></script></head>
+<body>
+<header><button id="browse" title="窗口列表" aria-label="窗口列表" disabled><i data-lucide="panels-top-left"></i></button><strong>Window Link</strong><div id="tabs"></div><button id="previous" title="切回上个窗口" aria-label="切回上个窗口" hidden><i data-lucide="arrow-left-right"></i></button><span id="state">正在连接</span><small id="stats"></small><button id="end" title="断开连接" aria-label="断开连接"><i data-lucide="phone-off"></i></button></header>
+<div id="manager" hidden>
+ <div class="library">
+  <div class="line"><h1>我的窗口 <span id="total"></span></h1><button id="return" aria-label="返回当前窗口" title="返回当前窗口" hidden><i data-lucide="x"></i></button></div>
+  <label class="search"><i data-lucide="search"></i><input id="query" type="search" autocomplete="off" placeholder="搜索应用或窗口标题" aria-label="搜索应用或窗口标题"></label>
+  <div id="filters"></div>
+  <div class="line" id="organize">
+   <select id="appFilter" aria-label="按应用筛选"></select>
+   <div id="viewActions"></div>
+  </div>
+  <div id="cards"></div>
+  <p id="empty" hidden></p>
+ </div>
+</div>
+<main><div id="surface"><canvas id="image"></canvas><canvas id="ink"></canvas><i id="cursor"></i></div><output id="notice"></output><button id="retry" hidden><i data-lucide="refresh-cw"></i>重新连接</button><button id="unfold" title="展开工具栏" hidden><i data-lucide="chevrons-up"></i></button><small id="protected" hidden>电脑正在操作 · 暂时只读</small></main>
+<nav id="tools"></nav>
+<aside hidden><div class="line"><b id="caption"></b><button id="close" title="收起"><i data-lucide="x"></i></button></div><section></section></aside>
+</body></html>

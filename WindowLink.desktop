@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=WindowLink
+Comment=Connect to a computer or share an X11 window
+Exec=sh -c "exec sh \"\$HOME/.local/share/windowlink/run-linux.sh\""
+Terminal=false
+Icon=preferences-desktop-remote-desktop
+Categories=Network;RemoteAccess;
