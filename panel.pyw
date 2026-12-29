@@ -464,6 +464,9 @@ class Panel:
         share.protect = self.protect.get()
         share.clipboard = self.clipboard.get()
         share.remember = self.remember.get()
+        if (full and getattr(self,"console",None) and not lan and not session and share.control
+                and not share.folder and not share.clipboard and share.expires is None):
+            share.trusted = self.console.trusted
         if full:
             share.discover = lambda: application_windows(sizes=True)
             share.prepare_target = prepare_target

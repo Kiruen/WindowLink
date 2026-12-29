@@ -10,7 +10,8 @@ history.replaceState(null,"",location.pathname);
 let ws, info, closing=false, retries=0, paused=false, frames=0, start=0, ping=0, quality=77, rate=20;
 let mode="tap", zoom=1, dx=0, dy=0, fit="fit", pointer, gesture, pinch, locked=false, recording, noticeTimer;
 const points=new Map(), clamp=(x,min,max)=>Math.max(min,Math.min(max,x));
-let color="#ff5234",padSpeed=1.6,adaptive=false,hostPaused=false;
+let color="#ff5234",padSpeed=1.6,adaptive=false,hostPaused=false,penSize=3;
+const redoLines=new Map();
 try{padSpeed=clamp(Number(localStorage.getItem("wl.speed"))||1.6,.5,3)}catch{}
 function notify(text){
  $("#notice").textContent=text;
@@ -18,6 +19,35 @@ function notify(text){
  noticeTimer=setTimeout(()=>$("#notice").textContent="",2500);
 }
 let pendingFrame=false, frameTimer, switching=false;
+const cursorShapes=new Set(["text","pointer","default","crosshair","wait","move","not-allowed","ew-resize","ns-resize","nesw-resize","nwse-resize"]);
+let cursorShape="default",cursorId=null,moveFrame=0;
+function interactive(){
+ return info?.control&&!paused&&!hostPaused&&!switching&&$("#manager").hidden&&$("#protected").hidden&&surface.style.pointerEvents!=="none";
+}
+function refreshCursor(){
+ if(cursorId!==info?.id){cursorId=info?.id;cursorShape="default"}
+ surface.style.cursor=gesture?.pan?"grabbing":mode==="draw"?"crosshair":mode==="pan"?"grab":
+   interactive()&&(mode==="tap"||mode==="drag")?cursorShape:"default";
+}
+function cancelHover(){
+ cancelAnimationFrame(moveFrame);moveFrame=0;
+}
+function hover(p){
+ cancelHover();
+ const target=info;
+ moveFrame=requestAnimationFrame(()=>{
+  moveFrame=0;
+  if(target===info&&interactive()&&!gesture&&panel.hidden)send("move",p);
+ });
+}
+function cancelGesture(){
+ cancelHover();
+ if(gesture?.drag)send("up",gesture.last);
+ gesture=null;pinch=null;
+ for(const id of points.keys())if(surface.hasPointerCapture(id))surface.releasePointerCapture(id);
+ points.clear();
+ refreshCursor();
+}
 function send(op,data={}){
  if(surface.style.pointerEvents==="none"&&!["select","end","ping","frame","note"].includes(op))return;
  if((switching||!$("#manager").hidden)&&!["select","end","ping"].includes(op))return;
@@ -54,13 +84,21 @@ function connect(){
   lastResponse=performance.now();
   if(typeof e.data==="string"){
    let msg=JSON.parse(e.data);
+   if(msg.cursorShape!==undefined){
+    if(msg.id===info?.id&&cursorShapes.has(msg.cursorShape)){
+     cursorId=msg.id;cursorShape=msg.cursorShape;refreshCursor();
+    }
+    return;
+   }
+   if(msg.windows&&msg.active!==info?.id)cancelGesture();
    if(msg.selectionRejected)rejectSelection(msg.selectionRejected);
    if(msg.notice){notify(msg.notice);return}
    if(msg.chat){notify("电脑："+msg.chat);return}
-   if(msg.blocked){$("#protected").hidden=false;return}
+   if(msg.blocked){cancelGesture();$("#protected").hidden=false;refreshCursor();return}
    if(msg.pong){
     ping=Math.round(performance.now()-msg.pong);
     $("#protected").hidden=!msg.protected||!info?.control;
+    if(msg.paused||msg.protected)cancelGesture();
     if(adaptive){[quality,rate]=ping>180?[42,7]:ping>80?[62,12]:[80,20]}
     if(hostPaused!==msg.paused){
      hostPaused=msg.paused;
@@ -68,10 +106,13 @@ function connect(){
       $("#cards").replaceChildren();renderWindows();
      }
     }
-    return
+    refreshCursor();return
    }
-   if(msg.paused){pendingFrame=false;image.getContext("2d").clearRect(0,0,image.width,image.height);state.textContent="电脑暂停";main.classList.remove("loading");frameTimer=setTimeout(next,800);return}
-   if(msg.windows){established=true;receiveCatalog(msg)}
+   if(msg.paused){cancelGesture();hostPaused=true;refreshCursor();pendingFrame=false;image.getContext("2d").clearRect(0,0,image.width,image.height);state.textContent="电脑暂停";main.classList.remove("loading");frameTimer=setTimeout(next,800);return}
+   if(msg.windows){
+    established=true;receiveCatalog(msg);$("#resume").hidden=!paused;
+    for(const id of redoLines.keys())if(!windows.some(w=>w.id===id))redoLines.delete(id);
+   }
    return;
   }
   const current=info;
@@ -84,18 +125,19 @@ function connect(){
   }
   if(current!==info||socket!==ws){bitmap.close();return}
   pendingFrame=false;
-  if(switching){bitmap.close();return}
+  if(switching||paused||hostPaused){bitmap.close();if(hostPaused)frameTimer=setTimeout(next,800);return}
   image.getContext("2d").drawImage(bitmap,0,0,info.w,info.h);
   main.classList.remove("loading");
-  surface.style.pointerEvents="";
+  if(surface.style.pointerEvents){surface.style.pointerEvents="";refreshCursor()}
   bitmap.close();frames++;
   state.textContent=paused?"已冻结":(info.control?"控制中":"只读");
   frameTimer=setTimeout(next,Math.max(0,1000/rate-(performance.now()-start)/frames*.55));
  };
  function lost(code){
   if(socket!==ws)return;
-  ws=null;showRoute("");
+  ws=null;showRoute("");cancelGesture();cursorId=null;hostPaused=false;
   resetCatalog();
+  $("#resume").hidden=true;redoLines.clear();
   info=null;points.clear();gesture=null;panel.hidden=true;
   state.textContent="已断开";$("#stats").textContent="";bar.replaceChildren();
   image.getContext("2d").clearRect(0,0,image.width,image.height);
@@ -132,9 +174,12 @@ setInterval(()=>{
  $("#stats").textContent=Math.round(frames*1000/(now-start))+" fps · "+ping+" ms";
  start=now;frames=0;
 },2000);
-document.onvisibilitychange=()=>{if(!document.hidden){next();refreshPreviews()}};
+window.addEventListener("blur",cancelGesture);
+window.addEventListener("pagehide",cancelGesture,{capture:true});
+document.onvisibilitychange=()=>{if(document.hidden)cancelGesture();else{next();refreshPreviews()}};
 function layout(){
  if(!info)return;
+ refreshCursor();
  const W=main.clientWidth,H=main.clientHeight;
  let scale=(fit==="width"?W/info.w:fit==="native"?1:Math.min(W/info.w,H/info.h))*zoom;
  let w=info.w*scale,h=info.h*scale;
@@ -146,72 +191,122 @@ function layout(){
 }
 new ResizeObserver(layout).observe(main);
 function reset(type="fit"){fit=type;zoom=1;dx=dy=0;layout()}
+function zoomAround(value,x,y,shiftX=0,shiftY=0){
+ const box=main.getBoundingClientRect();
+ const factor=clamp(value,1,6)/zoom;
+ dx=dx*factor+(x-box.left-box.width/2)*(1-factor)+shiftX;
+ dy=dy*factor+(y-box.top-box.height/2)*(1-factor)+shiftY;
+ zoom=clamp(value,1,6);layout();
+}
 function pos(e){
  const r=surface.getBoundingClientRect();
  return {x:clamp(Math.floor((e.clientX-r.left)*info.w/r.width),0,info.w-1),y:clamp(Math.floor((e.clientY-r.top)*info.h/r.height),0,info.h-1)};
 }
-function mark(a,b,hue){
- pen.lineCap="round";pen.lineWidth=Math.max(3,info.w/200);pen.strokeStyle=hue;
+function mark(a,b,line){
+ pen.lineCap="round";pen.lineWidth=line.width;pen.strokeStyle=line.color;
+ if(a.x===b.x&&a.y===b.y){
+  pen.beginPath();pen.arc(a.x,a.y,line.width/2,0,Math.PI*2);pen.fillStyle=line.color;pen.fill();return;
+ }
  pen.beginPath();pen.moveTo(a.x,a.y);pen.lineTo(b.x,b.y);pen.stroke();
 }
 function redraw(){
  pen.clearRect(0,0,ink.width,ink.height);
  for(const line of sketches.get(info.id)||[]){
-  for(let i=1;i<line.path.length;i++)mark(line.path[i-1],line.path[i],line.color)
+  mark(line.path[0],line.path[0],line);
+  for(let i=1;i<line.path.length;i++)mark(line.path[i-1],line.path[i],line)
  }
 }
+function editMarks(action){
+ const lines=sketches.get(info.id)||[],redo=redoLines.get(info.id)||[];
+ if(action==="clear")redo.push(...lines.splice(0).reverse());
+ else if(action==="undo"&&lines.length)redo.push(lines.pop());
+ else if(action==="redo"&&redo.length)lines.push(redo.pop());
+ sketches.set(info.id,lines);redoLines.set(info.id,redo);redraw();more();
+}
 const distance=()=>{const [a,b]=points.values();return Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)};
+function pinchState(){
+ const [a,b]=points.values();
+ return {distance:distance()||1,x:(a.clientX+b.clientX)/2,y:(a.clientY+b.clientY)/2};
+}
 surface.oncontextmenu=e=>e.preventDefault();
 surface.onpointerdown=e=>{
- if(!info||paused)return;
+ if(!info)return;
  if(!panel.hidden){panel.hidden=true;return}
+ if(e.pointerType==="mouse"&&![0,1,2].includes(e.button))return;
+ if(e.pointerType==="mouse")surface.focus({preventScroll:true});
+ cancelHover();
  surface.setPointerCapture(e.pointerId);points.set(e.pointerId,e);
  if(points.size>1){
   if(gesture?.drag)send("up",gesture.last);
-  gesture=null;pinch={distance:distance()||1,zoom};return;
+  gesture=null;pinch=pinchState();return;
  }
  let p=pos(e);
- gesture={x:e.clientX,y:e.clientY,last:p,t:Date.now(),scroll:0,drag:mode==="drag",moved:false};
+ const mouse=e.pointerType==="mouse";
+ const drag=interactive()&&e.button===0&&(mode==="drag"||(mode==="tap"&&mouse));
+ const pan=mode==="pan"||(mouse&&e.button===1);
+ gesture={x:e.clientX,y:e.clientY,last:p,t:Date.now(),scroll:0,drag,mouse,button:e.button,moved:false,pan};
+ if(pan){refreshCursor();return}
  if(mode==="draw"){
   if(!sketches.has(info.id))sketches.set(info.id,[]);
   const lines=sketches.get(info.id);
-  lines.push({color,path:[p]});
+  redoLines.delete(info.id);
+  lines.push({color,width:penSize*Math.max(1,info.w/600),path:[p]});
+  mark(p,p,lines.at(-1));
   if(lines.length>100){lines.shift();redraw()}
  }
  if(gesture.drag)send("down",p);
 };
 surface.onpointermove=e=>{
- if(!info||!points.has(e.pointerId))return;
+ if(!info)return;
+ if(!points.has(e.pointerId)){
+  if(e.pointerType==="mouse"&&!e.buttons&&!points.size&&interactive()&&panel.hidden&&(mode==="tap"||mode==="drag"))hover(pos(e));
+  return;
+ }
  const old=points.get(e.pointerId);points.set(e.pointerId,e);
  const X=e.clientX-old.clientX,Y=e.clientY-old.clientY;
  if(points.size>1){
-  if(!locked){zoom=clamp(pinch.zoom*distance()/pinch.distance,1,6);dx+=X/2;dy+=Y/2;layout()}
+  const now=pinchState();
+  if(!locked&&pinch)zoomAround(zoom*now.distance/pinch.distance,pinch.x,pinch.y,now.x-pinch.x,now.y-pinch.y);
+  pinch=now;
   return
  }
  const g=gesture;if(!g)return;
  const p=pos(e);
  if(Math.hypot(e.clientX-g.x,e.clientY-g.y)>6)g.moved=true;
+ if(g.pan){if(!locked){dx+=X;dy+=Y;layout()}return}
  if(mode==="draw"){
   const line=sketches.get(info.id).at(-1);
-  if(line.path.length<5000){line.path.push(p);mark(g.last,p,line.color)}
+  if(line.path.length<5000){line.path.push(p);mark(g.last,p,line)}
  }
- else if(mode==="drag")send("move",p);
+ else if(g.drag){
+  if(g.mouse&&!(e.buttons&1)){cancelGesture();return}
+  if(g.last.x!==p.x||g.last.y!==p.y)send("move",p);
+ }
  else if(mode==="pad"){
   pointer.x=clamp(pointer.x+Math.round(X*padSpeed),0,info.w-1);pointer.y=clamp(pointer.y+Math.round(Y*padSpeed),0,info.h-1);
-  layout();send("move",pointer)
- }else if(mode==="pan"&&!locked){dx+=X;dy+=Y;layout()}
- else if(g.moved){g.scroll+=Y;if(Math.abs(g.scroll)>28){send("scroll",{...p,dy:g.scroll});g.scroll=0}}
+  layout();if(interactive())send("move",pointer)
+ }
+ else if(!g.mouse&&interactive()&&g.moved){g.scroll+=Y;if(Math.abs(g.scroll)>28){send("scroll",{...p,dy:g.scroll});g.scroll=0}}
  g.last=p;
 };
-surface.onpointercancel=surface.onpointerup=e=>{
- points.delete(e.pointerId);
+surface.onpointerleave=cancelHover;
+surface.onlostpointercapture=surface.onpointercancel=surface.onpointerup=e=>{
+ if(!points.delete(e.pointerId))return;
  const g=gesture;gesture=null;if(!g||!info)return;
- const p=mode==="pad"?pointer:pos(e);
+ if(g.pan){refreshCursor();return}
+ const p=e.type!=="pointerup"?g.last:mode==="pad"?pointer:pos(e);
  if(g.drag)send("up",p);
- else if(!paused&&e.type==="pointerup"&&info.control&&!g.moved&&["tap","pad"].includes(mode))
-  send(e.button===2||Date.now()-g.t>550?"right":"tap",p);
+ else if(e.type==="pointerup"&&interactive()&&!g.moved&&["tap","pad","drag"].includes(mode))
+  send(g.button===2||(!g.mouse&&Date.now()-g.t>550)?"right":"tap",p);
 };
-surface.onwheel=e=>{e.preventDefault();if(info&&!paused)send("scroll",{...pos(e),dy:-e.deltaY})};
+surface.onauxclick=e=>{if(e.button===1)e.preventDefault()};
+surface.onwheel=e=>{
+ e.preventDefault();
+ if(!info||!panel.hidden||!e.deltaY)return;
+ if(e.ctrlKey||e.metaKey){
+  if(!locked&&!points.size)zoomAround(zoom*Math.exp(-e.deltaY*(e.deltaMode ? .04 : .002)),e.clientX,e.clientY);
+ }else if(interactive())send("scroll",{...pos(e),dy:-e.deltaY});
+};
 function button(parent,icon,name,action,show=false,on=false){
  const b=el("button");b.title=name;b.setAttribute("aria-label",name);
  if(icon){let i=el("i");i.dataset.lucide=icon;b.append(i)}
@@ -220,12 +315,21 @@ function button(parent,icon,name,action,show=false,on=false){
  if(on)b.className="on";parent.append(b);return b;
 }
 function group(name="row"){let d=el("div");d.className=name;section.append(d);return d}
-function open(title){$("#caption").textContent=title;section.replaceChildren();panel.hidden=false}
+function adjust(name,min,max,step,value,unit,apply){
+ const row=group("adjust"),label=el("label"),range=el("input"),result=el("span");
+ label.textContent=name;
+ Object.assign(range,{type:"range",min,max,step,value,id:"range"+section.childElementCount});
+ label.htmlFor=range.id;
+ result.textContent=range.value+unit;
+ range.oninput=()=>{result.textContent=range.value+unit;apply(Number(range.value))};
+ row.append(label,range,result);
+}
+function open(title){cancelGesture();$("#caption").textContent=title;section.replaceChildren();panel.hidden=false}
 function hide(){panel.hidden=true}
 $("#close").onclick=hide;
 $("#end").onclick=()=>{
  if(windows.length&&!confirm("结束共享？本次邀请链接将失效。"))return;
- closing=true;clearTimeout(reconnectTimer);send("end");ws?.close();state.textContent="已结束";
+ cancelGesture();closing=true;clearTimeout(reconnectTimer);send("end");ws?.close();state.textContent="已结束";
 };
 $("#retry").onclick=()=>{closing=false;retries=0;$("#retry").hidden=true;connect()};
 function fold(value){
@@ -233,7 +337,7 @@ function fold(value){
  $("#unfold").hidden=!value;hide()
 }
 $("#unfold").onclick=()=>fold(false);
-function setMode(value){mode=value;hide();tools();layout()}
+function setMode(value){cancelGesture();mode=value;hide();tools();layout()}
 function tools(){
  bar.replaceChildren();
  const modes=[["tap","pointer","触控"],["pad","mouse","触控板"],["drag","move","拖拽"]];
@@ -254,6 +358,10 @@ function display(){
  button(g,"maximize","全屏",async()=>{hide();if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen()},true);
  button(g,"rotate-cw","横屏",async()=>{hide();if(!document.fullscreenElement)await document.documentElement.requestFullscreen();await screen.orientation.lock("landscape")},true);
  button(g,"smartphone","自动旋转",()=>{screen.orientation.unlock();hide()},true);
+ adjust("缩放比例",100,600,5,Math.round(zoom*100),"%",value=>{
+  const box=main.getBoundingClientRect();
+  zoomAround(value/100,box.left+box.width/2,box.top+box.height/2);
+ });
  const row=group();
  for(let [n,q,f] of [["省流",42,6],["均衡",77,20],["精细",92,12]])button(row,null,n,()=>{adaptive=false;quality=q;rate=f;display()},true,!adaptive&&quality===q);
  button(row,null,"自动",()=>{adaptive=true;display()},true,adaptive);
@@ -270,13 +378,23 @@ function keyboard(note=false){
  open(note?"给电脑留言":"输入");
  const t=el("textarea");t.maxLength=note?256:512;t.rows=2;t.placeholder=note?"消息":"文本";section.append(t);
  const draft=note?"note":info.id;t.value=drafts.get(draft)||"";
- t.oninput=()=>drafts.set(draft,t.value);
+ const count=el("small");count.className="count";section.append(count);
  let row=group();
- button(row,"send","发送",()=>{
-  if(!note&&(hostPaused||paused||!$("#protected").hidden)){notify("当前只读，草稿已保留");return}
-  if(t.value)send(note?"note":"text",{text:t.value});
-  drafts.delete(draft);t.value="";t.focus()
- },true).className="accent";
+ function submit(){
+  if(!t.value)return;
+  if(!note&&!interactive()){notify("当前只读，草稿已保留");return}
+  send(note?"note":"text",{text:t.value});
+  drafts.delete(draft);t.value="";update();t.focus()
+ }
+ const sendButton=button(row,"send","发送",submit,true);
+ sendButton.className="accent";
+ function update(){count.textContent=t.value.length+" / "+t.maxLength;sendButton.disabled=!t.value}
+ update();
+ t.oninput=()=>{drafts.set(draft,t.value);update()};
+ t.onkeydown=e=>{
+  if(e.isComposing||e.keyCode===229)return;
+  if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();submit()}
+ };
  if(!note){
   for(let [i,c] of [["delete",8],["corner-down-left",13],["space",32]])button(row,i,c===8?"退格":c===13?"回车":"空格",()=>send("text",{text:String.fromCharCode(c)}));
   row=group();
@@ -287,13 +405,23 @@ function keyboard(note=false){
  lucide.createIcons();t.focus();
 }
 document.onkeydown=e=>{
- if(!info?.control||switching||!$("#manager").hidden||!panel.hidden||e.ctrlKey||e.altKey||e.metaKey||paused||e.target.closest("input,button,textarea,select"))return;
+ if(e.isComposing||e.keyCode===229)return;
+ if(!panel.hidden&&e.key==="Escape"){hide();surface.focus({preventScroll:true});return}
+ if(!interactive()||!panel.hidden||e.altKey||e.target.closest("input,button,textarea,select"))return;
+ if(e.ctrlKey||e.metaKey){
+  const key=e.key.toLowerCase();
+  if(info.desktop&&document.activeElement===surface&&!e.shiftKey&&["a","c","v","x","z","s","f","y"].includes(key)){
+   e.preventDefault();send("shortcut",{key});
+  }
+  return;
+ }
  if([33,34,35,36,37,38,39,40,46].includes(e.keyCode))send("key",{key:e.keyCode});
  else if(e.key.length===1||["Enter","Backspace"].includes(e.key))send("text",{text:e.key.length===1?e.key:String.fromCharCode(e.keyCode)});
  else return;e.preventDefault()
 };
 function save(blob,name){
- const a=el("a");a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000)
+ const a=el("a");a.href=URL.createObjectURL(blob);a.download=name;a.hidden=true;
+ document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
 }
 function snapshot(){
  const c=el("canvas");c.width=info.w;c.height=info.h;
@@ -301,13 +429,42 @@ function snapshot(){
  const file=info.app.replace(/[^a-z0-9_\u4e00-\u9fff-]/gi,"_")+"-"+Date.now()+".png";
  c.toBlob(b=>save(b,file));hide()
 }
-function record(){
- if(recording){recording.stop();recording=null;more();return}
- let chunks=[];const stream=image.captureStream(15);
- recording=new MediaRecorder(stream);recording.ondataavailable=e=>chunks.push(e.data);
- recording.onstop=()=>{stream.getTracks().forEach(t=>t.stop());save(new Blob(chunks),"Window-"+Date.now()+".webm");recording=null};
- recording.start();const current=recording;setTimeout(()=>{if(current.state!=="inactive")current.stop()},120000);hide();notify("录制中")
+function stopRecord(){
+ if(recording&&recording.state!=="inactive")recording.stop();
 }
+$("#stopRecord").onclick=stopRecord;
+function record(){
+ if(recording){stopRecord();hide();return}
+ const chunks=[],stream=image.captureStream(15);
+ let timer;
+ const cleanup=()=>{
+  clearInterval(timer);stream.getTracks().forEach(t=>t.stop());
+  recording=null;$("#stopRecord").hidden=true;
+ };
+ try{
+  recording=new MediaRecorder(stream);
+  recording.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+  recording.onstop=()=>{
+   cleanup();
+   if(chunks.length)save(new Blob(chunks,{type:chunks[0].type||"video/webm"}),"Window-"+Date.now()+".webm");
+   else notify("未收到可录制的画面");
+  };
+  recording.start();
+ }catch(err){cleanup();throw err}
+ const start=performance.now();
+ function elapsed(){
+  const s=Math.floor((performance.now()-start)/1000);
+  $("#stopRecord time").textContent=[Math.floor(s/60),s%60].map(n=>String(n).padStart(2,"0")).join(":");
+  if(s>=120)stopRecord();
+ }
+ hide();elapsed();timer=setInterval(elapsed,250);$("#stopRecord").hidden=false;
+}
+function freeze(value){
+ cancelGesture();paused=value;refreshCursor();hide();$("#resume").hidden=!paused;
+ if(paused){clearTimeout(frameTimer);state.textContent="已冻结"}
+ else next();
+}
+$("#resume").onclick=()=>freeze(false);
 async function files(){
  if(rtcMode)return;
  open("共享目录");
@@ -339,15 +496,18 @@ function more(){
  open("会话");const g=group("grid");
  button(g,"camera","截图",snapshot,true);
  button(g,"video",recording?"停止录制":"录制",record,true,!!recording);
- button(g,paused?"play":"pause",paused?"恢复":"冻结",()=>{paused=!paused;if(!paused)next();hide();notify(paused?"已冻结":"已恢复")},true);
+ button(g,paused?"play":"pause",paused?"恢复":"冻结",()=>freeze(!paused),true);
  button(g,"pencil","本地标注",()=>setMode("draw"),true,mode==="draw");
- button(g,"eraser","清除标注",()=>{sketches.delete(info.id);redraw();hide()},true);
- button(g,"undo-2","撤销标注",()=>{sketches.get(info.id)?.pop();redraw();hide()},true);
+ const hasInk=!!sketches.get(info.id)?.length;
+ button(g,"eraser","清除标注",()=>editMarks("clear"),true).disabled=!hasInk;
+ button(g,"undo-2","撤销标注",()=>editMarks("undo"),true).disabled=!hasInk;
+ button(g,"redo-2","重做标注",()=>editMarks("redo"),true).disabled=!redoLines.get(info.id)?.length;
  button(g,"panel-bottom-close","收起工具栏",()=>fold(true),true);
  button(g,"message-square","留言",()=>keyboard(true),true);
  if(info.files)button(g,"folder","共享目录",files,true);
  button(g,"activity","连接信息",()=>{hide();notify(info.w+" × "+info.h+" · "+ping+" ms"+(deadline?" · 剩余 "+Math.max(0,Math.ceil((deadline-Date.now())/60000))+" 分钟":""))},true);
  button(g,"refresh-cw","重新连接",()=>{retries=0;ws.close()},true);
+ adjust("笔宽",1,12,1,penSize,"",value=>{penSize=value});
  const palette=group("row palette");
  for(const [name,hue] of [["红","#ff5234"],["黄","#ffcf38"],["绿","#27db95"],["蓝","#4692ff"],["白","#ffffff"]]){
   const swatch=button(palette,null,name+"色标注",()=>{color=hue;setMode("draw")},false,color===hue);

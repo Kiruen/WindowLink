@@ -18,6 +18,8 @@ final class PhoneAssist {
 
     PhoneAssist(MainActivity app) { this.app = app; }
 
+    boolean running() { return current != null; }
+
     void attach(TextView status, TextView toggle) {
         this.status = status;
         this.toggle = toggle;
@@ -36,14 +38,19 @@ final class PhoneAssist {
 
     void toggle() {
         if (current != null) { stop(); return; }
-        if (app.reconnecting || app.socket != null) { app.toast("请先断开当前连接"); return; }
+        if (app.reconnecting || app.retryPending || app.socket != null) { app.toast("请先断开当前连接"); return; }
         Session session = new Session();
         current = session;
-        update("等待已授权的 ADB 电脑 · 2 分钟");
+        countdown(session);
         new Thread(session, "WindowLink consent").start();
-        app.ui.postDelayed(() -> {
-            if (current == session && !session.active) stop();
-        }, 120000);
+    }
+
+    private void countdown(Session session) {
+        if(current!=session||session.active)return;
+        long left=session.deadline-android.os.SystemClock.elapsedRealtime();
+        if(left<=0){stop();update("等待超时");return;}
+        update("等待电脑 · "+SessionRules.duration(left));
+        app.ui.postDelayed(()->countdown(session),Math.min(1000,left));
     }
 
     void stop() {
@@ -55,6 +62,7 @@ final class PhoneAssist {
     }
 
     private final class Session implements Runnable {
+        final long deadline=android.os.SystemClock.elapsedRealtime()+120000;
         volatile LocalServerSocket server;
         volatile LocalSocket socket;
         volatile boolean allowed, active;
@@ -88,7 +96,8 @@ final class PhoneAssist {
                 int mode = socket.getInputStream().read();
                 if (mode < 0 || mode > 3) return;
                 app.ui.post(() -> ask(mode));
-                if (!decision.await(30, TimeUnit.SECONDS) || !allowed || current != this) return;
+                if (!decision.await(30, TimeUnit.SECONDS) || !allowed || current != this ||
+                       android.os.SystemClock.elapsedRealtime()>=deadline) return;
                 active = true;
                 socket.getOutputStream().write(1);
                 app.ui.post(() -> {

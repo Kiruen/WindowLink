@@ -30,11 +30,4 @@ final class LanTls {
         return client.newBuilder().sslSocketFactory(tls.getSocketFactory(), trust).build();
     }
 
-    static boolean privateIp(String host) {
-        if (!host.matches("[0-9]{1,3}([.][0-9]{1,3}){3}")) return false;
-        String[] octets = host.split("[.]");
-        for (String octet : octets) if (Integer.parseInt(octet) > 255) return false;
-        int a = Integer.parseInt(octets[0]), b = Integer.parseInt(octets[1]);
-        return a == 10 || a == 172 && b >= 16 && b <= 31 || a == 192 && b == 168;
-    }
 }

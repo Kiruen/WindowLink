@@ -62,7 +62,7 @@ public final class MainActivity extends Activity {
     TextView badge;
     WebSocket socket;
     String origin="",token="",current="",previous="",pending="",filter="",query="";
-    boolean stopped,connected,library,waiting,control,covered,visible=true,reconnecting;
+    boolean stopped,connected,library,waiting,control,covered,visible=true,reconnecting,retryPending;
     int attempts,quality=78;
     String appFilter="";
     boolean toolbarFolded,headerFolded;
@@ -108,6 +108,7 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle saved){
         super.onCreate(saved);
         prefs=getSharedPreferences("wl",MODE_PRIVATE);
+        displayPolicy();
         surface=new RemoteView(this);
         root=row(true);root.setBackgroundColor(BG);setContentView(root);
         root.setOnApplyWindowInsetsListener((v,i)->{
@@ -115,14 +116,27 @@ public final class MainActivity extends Activity {
             else v.setPadding(i.getSystemWindowInsetLeft(),i.getSystemWindowInsetTop(),i.getSystemWindowInsetRight(),i.getSystemWindowInsetBottom());
             return i;
         });
-        String invitation=getIntent().getStringExtra("invitation");
-        accept(invitation==null?(prefs.getBoolean("auto.reconnect",true)?Pairing.load(prefs):""):invitation);
+        if(!sharedText(getIntent())){
+            String invitation=getIntent().getStringExtra("invitation");
+            accept(invitation==null?(prefs.getBoolean("auto.reconnect",true)?Pairing.load(prefs):""):invitation);
+        }
         ui.post(pulse);
     }
     @Override protected void onNewIntent(Intent intent){
         super.onNewIntent(intent);
+        if(sharedText(intent))return;
         String link=intent.getStringExtra("invitation");
         if(link!=null)accept(link);
+    }
+    boolean sharedText(Intent intent){
+        if(!Intent.ACTION_SEND.equals(intent.getAction()))return false;
+        CharSequence raw=intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        if(connected||socket!=null||rtc!=null||reconnecting||retryPending||phoneAssist.running()){
+            toast("请先结束当前会话");
+        }else{
+            homeScreen.prefill(raw==null||raw.length()>2048?"":raw.toString().trim());
+        }
+        return true;
     }
     private void confirmRtc(URI signal, String link){
         if(root.getChildCount()==0) home("未连接");
@@ -141,6 +155,7 @@ public final class MainActivity extends Activity {
                     rtc=new RtcViewer(this,signal);
                     add(body,rtc,MATCH,0,1);
                     rtc.start(link);
+                    displayPolicy();
                 }catch(RuntimeException unavailable){
                     releaseRtc();
                     home("无法启动系统 WebView");
@@ -157,6 +172,14 @@ public final class MainActivity extends Activity {
         releaseRtc();
         home("已断开");
     }
+    void displayPolicy(){
+        if(prefs.getBoolean("session.secure",false))
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        if(visible&&(connected||rtc!=null)&&prefs.getBoolean("session.awake",false))
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
     void accept(String link){
         if(signalPrompt!=null)signalPrompt.dismiss();
         link=link.trim();
@@ -169,23 +192,10 @@ public final class MainActivity extends Activity {
                 confirmRtc(RtcViewer.signalOrigin(link),link);
                 return;
             }
-            URI uri=new URI(link);
-            String host=uri.getHost(),secret=uri.getFragment();
-            if(host==null||uri.getPort()!=21129||uri.getUserInfo()!=null||secret==null)
-                throw new IllegalArgumentException();
-            OkHttpClient transport;
-            if("https".equals(uri.getScheme())&&LanTls.privateIp(host)&&secret.matches("[a-zA-Z0-9_-]{32}[.][0-9a-f]{64}")){
-                transport=LanTls.pinned(baseClient,secret.substring(33));
-                secret=secret.substring(0,32);
-            }else{
-                if(!"http".equals(uri.getScheme())||!host.matches("100[.][0-9]{2,3}[.][0-9]{1,3}[.][0-9]{1,3}")
-                        ||!secret.matches("[a-zA-Z0-9_-]{32}"))throw new IllegalArgumentException();
-                int subnet=Integer.parseInt(host.split("[.]")[1]);
-                if(subnet<64||subnet>127)throw new IllegalArgumentException();
-                transport=baseClient;
-            }
+            SessionRules.Direct direct=new SessionRules.Direct(link);
+            OkHttpClient transport=direct.pin.isEmpty()?baseClient:LanTls.pinned(baseClient,direct.pin);
             phoneAssist.stop();
-            disconnect();client=transport;origin=uri.getScheme()+"://"+host+":21129";token=secret;
+            disconnect();client=transport;origin=direct.origin;token=direct.token;
             metered=getSystemService(ConnectivityManager.class).isActiveNetworkMetered();
             if(autoVideo)setTier(metered?3:1);
             attempts=0;stopped=false;connect();
@@ -195,10 +205,12 @@ public final class MainActivity extends Activity {
         }
     }
     void home(String status){
+        displayPolicy();
         homeScreen.show(status);
     }
     void connect(){
         if(stopped)return;
+        retryPending=false;
         controlStart=SystemClock.elapsedRealtime();
         if(socket!=null)socket.cancel();
         home(attempts>0?"正在重连":"正在连接");
@@ -255,14 +267,22 @@ public final class MainActivity extends Activity {
         if(stopped)return;
         if(retryable&&(reconnecting||attempts<4)){
             attempts++;
+            retryPending=true;
             home(message+"\n正在重试（"+attempts+"）");
             ui.postDelayed(retry,Math.min(visible?2500:15000,400L<<Math.min(attempts-1,6)));
-        }else {reconnecting=false;home(message);}
+        }else {reconnecting=false;retryPending=retryable;home(message);}
+    }
+    void retryNow(){
+        if(stopped||socket!=null||!retryPending)return;
+        ui.removeCallbacks(retry);
+        attempts=0;
+        connect();
     }
     final Runnable retry=()->{if(socket==null&&!stopped)connect();};
     void disconnect(){
         releaseRtc();
-        ui.removeCallbacks(retry);stopped=true;connected=false;waiting=false;reconnecting=false;
+        ui.removeCallbacks(retry);stopped=true;connected=false;waiting=false;reconnecting=retryPending=false;
+        displayPolicy();
         stopVideo();
         mediaTicket=resumeKey="";hostPaused=false;
         previousTexture=recoveryStart=recoveredMs=maxVideoGap=0;
@@ -441,6 +461,7 @@ public final class MainActivity extends Activity {
             boolean first=!connected;
             if(first)lastPong=SystemClock.elapsedRealtime();
             connected=true;reconnecting=false;attempts=0;control=data.optBoolean("control");
+            if(first)displayPolicy();
             restoreWindows=data.optBoolean("restoreWindows");
             if(first)Pairing.connected(prefs,origin,data.optString("hostName"));
             if(data.has("remaining"))expiresAt=data.isNull("remaining")?0:
@@ -843,7 +864,9 @@ public final class MainActivity extends Activity {
     void options(){
         List<String> menu=new ArrayList<>();
         if(!library){
-            Collections.addAll(menu,"画中画","切换横竖屏","跟随系统旋转","画质","连接信息","截图",freeze?"恢复画面":"冻结画面");
+            Collections.addAll(menu,"画中画","切换横竖屏","跟随系统旋转","画质","连接信息");
+            if(!prefs.getBoolean("session.secure",false))menu.add("截图");
+            menu.add(freeze?"恢复画面":"冻结画面");
             Collections.addAll(menu,"视图大小",surface.viewLocked?"解锁视图":"锁定视图","收起工具栏","触控板灵敏度");
             Collections.addAll(menu,surface.annotating?"退出标注":"开始标注","标注颜色","撤销标注","清空标注");
             if(control&&windows.get(current).optBoolean("desktop"))menu.add("快捷键");
@@ -1067,12 +1090,14 @@ public final class MainActivity extends Activity {
     }
     @Override public void onStart(){
         super.onStart();visible=true;
+        displayPolicy();
         if(rtc!=null)rtc.onResume();
         if(connected){frame();preview();startVideo();}
         else if(reconnecting&&socket==null){ui.removeCallbacks(retry);retry.run();}
     }
     @Override public void onStop(){
         super.onStop();visible=isInPictureInPictureMode();
+        displayPolicy();
         if(!visible&&rtc!=null)rtc.onPause();
         if(!visible){previousTexture=0;stopVideo();}
     }

@@ -8,16 +8,10 @@ import re
 import shutil
 import socket
 import subprocess
-import webbrowser
 
-from host import ROOT, Share, Window
-from invite import open_invite
-
-
-def binary():
-    name = "windowlink.exe" if os.name == "nt" else "windowlink"
-    paths = [ROOT/"target"/"console"/p/name for p in ("release","debug")]
-    return next((p for p in paths if p.is_file()), None)
+from host import Share, Window
+from native_session import binary, sessions
+from trusted import Trusted, invitation, identity
 
 
 async def capture(*args):
@@ -41,9 +35,10 @@ class Console:
         self.scr = str(win.SCR) if win else shutil.which("scrcpy")
         self.mirror = self.proc = self.job = self.linux_share = None
         self.assist = None
-        self.viewer = None
         self.local = ""
         self.peers, self.devices, self.catalog = {}, [], {}
+        self.trusted = Trusted(capture) if win else None
+        self.owned = {}
         self.note = "就绪"
         self.opening = False
 
@@ -69,6 +64,7 @@ class Console:
         return available()
 
     async def refresh(self):
+        self.owned = {}
         self.local, self.peers, self.devices = "", {}, []
         try:
             data = json.loads(await capture("tailscale","status","--json"))
@@ -76,6 +72,10 @@ class Console:
             for p in (data.get("Peer") or {}).values():
                 if p.get("Online") and p.get("TailscaleIPs"):
                     self.peers[p["TailscaleIPs"][0]] = p["HostName"]
+                    ip = p["TailscaleIPs"][0]
+                    match = identity(data,ip)
+                    if self.trusted and match:
+                        self.owned[ip]=match
         except (OSError, RuntimeError, ValueError, IndexError, KeyError, TypeError):
             self.note = "Tailscale 未连接"
         if self.adb and Path(self.adb).is_file():
@@ -84,7 +84,8 @@ class Console:
                 self.devices = [r.split()[0] for r in rows if r.endswith("\tdevice")]
             except (OSError,RuntimeError):
                 self.note = "ADB 暂不可用"
-        self.emit(info=dict(name=socket.gethostname(), local=self.local, peers=self.peers,
+        self.emit(info=dict(name=socket.gethostname(), local=self.local, peers=self.peers, owned=list(self.owned),
+                            trusted=list(self.trusted.entries) if self.trusted else [],
                             devices=self.devices, windows=bool(self.win)))
 
     async def share(self, msg):
@@ -179,21 +180,41 @@ class Console:
         op, s = msg["op"], self.active
         if op=="refresh":
             await self.refresh()
+        elif op=="control" and self.trusted:
+            ip=msg["peer"]
+            if ip not in self.owned or await self.trusted.lookup(ip)!=self.owned[ip]:
+                raise ValueError("设备身份有变化，请刷新")
+            self.note="正在连接 "+self.peers[ip]
+            try:
+                link=await invitation(ip)
+                await sessions.open(link, self.peers[ip])
+                self.note="已打开远程会话"
+            except asyncio.TimeoutError:
+                self.note="连接超时，请检查两端 Tailscale 和目标共享状态"
+            except OSError as exc:
+                self.note=("目标未监听，请在被控端开启个人共享" if exc.errno in (61,111,10061)
+                           else "无法连接目标，请检查 Tailscale 网络")
+            except RuntimeError:
+                self.note="无法启动远程窗口，请检查完整客户端安装"
+        elif op=="trust" and self.trusted:
+            ip=msg["peer"]
+            if msg["enabled"]:
+                if ip not in self.owned or await self.trusted.lookup(ip)!=self.owned[ip]:
+                    raise ValueError("设备身份有变化，请刷新")
+                self.trusted.update(ip,self.owned[ip])
+                self.note="已允许该设备免确认控制本机" if s and s.trusted else "已保存信任，个人共享开启后生效"
+            else:
+                self.trusted.update(ip,None)
+                if s and s.controller==ip and s.connection is not None:
+                    await s.connection.close(code=4003)
+                self.note="已撤销免确认控制"
+            self.emit(trusted=list(self.trusted.entries))
         elif op=="join":
             try:
-                link=msg["link"].strip()
-                if link.startswith("wlrtc:"):
-                    from rtc_host import decode_link, viewer_site
-                    decode_link(link)
-                    if self.viewer is None:
-                        self.viewer=await viewer_site()
-                    if not await asyncio.to_thread(webbrowser.open,self.viewer[1]+link):
-                        raise RuntimeError()
-                else:
-                    await asyncio.to_thread(open_invite,link)
+                await sessions.open(msg["link"])
                 self.note = "已打开远程会话"
             except (OSError,ValueError,RuntimeError,TypeError,ImportError):
-                self.note = "请检查邀请、组件和默认浏览器"
+                self.note = "请检查邀请与原生会话组件"
         elif op=="targets":
             self.catalog = self.targets()
             self.emit(targets=[[h,v[1]] for h,v in self.catalog.items()])
@@ -266,7 +287,7 @@ class Console:
                          signal=os.getenv("WINDOWLINK_SIGNAL_URL",""),
                          route=getattr(s,"route","lan" if s and s.lan else "tail"),
                          connected=bool(s and s.connection is not None and not s.connection.closed),
-                         peer=s.peer if s else "", control=bool(s and s.control), mirror=bool(self.assist),
+                         peer=(s.controller or s.peer) if s else "", control=bool(s and s.control), mirror=bool(self.assist),
                          protect=bool(s and s.protect), note=self.note,
                          waiting=getattr(self.panel,"waiting_for_network",False),
                          folder=getattr(self.panel,"folder",None) or "")
@@ -276,9 +297,7 @@ class Console:
             await asyncio.sleep(.2)
 
     async def shutdown(self):
-        if self.viewer:
-            await self.viewer[0].cleanup()
-            self.viewer=None
+        await sessions.close()
         await self.stop_assist()
         if self.proc and self.proc.returncode is None:
             proc = self.proc
@@ -318,8 +337,7 @@ class Console:
             if self.panel and not self.panel.closed and (code or not self.panel.tray_ready):
                 self.panel.show_classic()
             if not self.panel:
-                if self.viewer:
-                    await self.viewer[0].cleanup()
+                await sessions.close()
                 if self.active:
                     self.active.done.set()
                 if self.job:

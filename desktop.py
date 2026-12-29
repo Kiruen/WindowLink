@@ -1,6 +1,7 @@
 """Explicitly authorized interactive desktop mode, separate from HWND sharing."""
 import asyncio
 import ctypes
+from functools import lru_cache
 from ctypes import wintypes
 from concurrent.futures import ThreadPoolExecutor
 
@@ -19,19 +20,33 @@ class CursorInfo(ctypes.Structure):
                 ("handle", wintypes.HANDLE), ("position", wintypes.POINT)]
 
 
+@lru_cache(maxsize=1)
+def system_cursors():
+    load = ctypes.windll.user32.LoadCursorW
+    load.argtypes = (wintypes.HINSTANCE, ctypes.c_void_p)
+    load.restype = wintypes.HANDLE
+    shapes = {32513: "text", 32514: "wait", 32515: "crosshair",
+              32642: "nwse-resize", 32643: "nesw-resize", 32644: "ew-resize",
+              32645: "ns-resize", 32646: "move", 32648: "not-allowed", 32649: "pointer"}
+    return {handle: name for number, name in shapes.items() if (handle := load(None, number))}
+
+
 class Desktop(Window):
     cursor_overlay = False
 
-    def cursor_position(self):
+    def cursor_sample(self):
         info = CursorInfo()
         info.size = ctypes.sizeof(info)
         if not ctypes.windll.user32.GetCursorInfo(ctypes.byref(info)) or info.flags != 1:
-            return None
+            return None, "default"
         x = info.position.x - self.monitor["left"]
         y = info.position.y - self.monitor["top"]
         if 0 <= x < self.w and 0 <= y < self.h:
-            return x, y
-        return None
+            return (x, y), system_cursors().get(info.handle, "default")
+        return None, "default"
+
+    def cursor_position(self):
+        return self.cursor_sample()[0]
 
     def __init__(self,*args):
         super().__init__(*args)
@@ -127,6 +142,8 @@ class Desktop(Window):
         elif op in ("tap","right","down","up","move","scroll"):
             x,y=int(data["x"]),int(data["y"])
             if not 0<=x<self.w or not 0<=y<self.h:
+                if op=="up":
+                    self.release()
                 return
             self.mouse.position=(self.monitor["left"]+x,self.monitor["top"]+y)
             if op in ("tap","right"):

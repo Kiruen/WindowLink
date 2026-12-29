@@ -180,7 +180,9 @@ class IceShare(Share):
             await asyncio.gather(self.client_task,return_exceptions=True)
             self.client_task=None
         if pc:
-            await pc.close()
+            # Cancelling the signal reader must not cancel aiortc's shared
+            # close future while its connection-state callback is finishing.
+            await asyncio.shield(pc.close())
         self.route=""
 
     async def answer(self,ws,msg,servers):

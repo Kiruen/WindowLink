@@ -162,6 +162,8 @@ class Share:
         self.done = asyncio.Event()
         self.connection = None
         self.media_owner = None
+        self.trusted = None
+        self.controller = None
         self.media_delay = 0
         self.media_ticket = None
         self.media_stats = asyncio.Queue(maxsize=16)
@@ -230,6 +232,8 @@ class Share:
                 return web.FileResponse(ROOT / filename)
             app.router.add_get(url, asset)
         app.router.add_get("/session", self.session)
+        if self.trusted is not None:
+            app.router.add_post("/desktop-access", self.desktop_access)
         app.router.add_get("/video/{id}", self.video)
         app.router.add_get("/preview/{id}", self.preview)
         app.router.add_get("/files", self.files)
@@ -384,7 +388,10 @@ class Share:
 
     @web.middleware
     async def guard(self, request, handler):
-        if (self.done.is_set() or request.remote != self.peer or request.host != self.authority
+        extra = request.remote != self.peer
+        if (self.done.is_set() or request.host != self.authority
+                or (extra and (self.trusted is None or request.remote not in self.trusted.entries
+                               or request.path.startswith(("/video/","/preview/","/files"))))
                 or request.headers.get("Origin", self.origin) != self.origin):
             raise web.HTTPForbidden()
         response = await handler(request)
@@ -417,27 +424,38 @@ class Share:
         refresh = 0
         while self.connection is ws and not ws.closed and not self.done.is_set():
             target = self.active
-            if (not self.paused and getattr(target, "cursor_overlay", False)
+            overlay = getattr(target, "cursor_overlay", False)
+            sample = getattr(target, "cursor_sample", None)
+            if (not self.paused and (overlay or sample)
                     and self.windows.get(target.id) is target):
-                point = target.cursor_position()
+                state = dict(id=target.id)
+                if sample:
+                    point, state["cursorShape"] = sample()
+                else:
+                    point = target.cursor_position()
+                if overlay:
+                    state["cursor"] = point
                 now = time.monotonic()
-                if last != (target.id, point) or now >= refresh:
-                    await ws.send_json(dict(id=target.id, cursor=point))
-                    last = target.id, point
+                if last != state or now >= refresh:
+                    await ws.send_json(state)
+                    last = state
                     refresh = now + 2
                 await asyncio.sleep(1/30)
             else:
                 last = None
                 await asyncio.sleep(.1)
 
+    async def desktop_access(self, req):
+        return await self.trusted.issue(self, req)
+
     async def session(self, req):
         if req.headers.get("Origin") != self.origin:
             raise web.HTTPForbidden()
         ws = web.WebSocketResponse(heartbeat=6, timeout=1, max_msg_size=8192)
         await ws.prepare(req)
-        return await self.serve_session(ws, req.headers.get("X-WindowLink-Cursor") == "1")
+        return await self.serve_session(ws, req.headers.get("X-WindowLink-Cursor") == "1",req.remote)
 
-    async def serve_session(self, ws, cursor=False):
+    async def serve_session(self, ws, cursor=False, remote=None):
         try:
             hello = await ws.receive(timeout=8)
         except asyncio.TimeoutError:
@@ -451,16 +469,26 @@ class Share:
         native = token.startswith("app:")
         if native or video_requested:
             token = token.split(":", 1)[1]
-        if not self.accepts(token):
+        remote = remote or self.peer
+        using_ticket = remote != self.peer or (self.trusted is not None and
+                                               self.trusted.accepts(self,remote,token))
+        if using_ticket:
+            if (native or video_requested or self.trusted is None or not self.trusted.accepts(self,remote,token)
+                    or not await self.trusted.verify(remote) or not self.trusted.accepts(self,remote,token)):
+                await ws.close(code=4003)
+                return ws
+        elif not self.accepts(token):
             await ws.close(code=4003)
             return ws
         if self.connection is not None:
             await ws.close(code=4009)
             return ws
         self.connection = ws
+        self.controller = remote
         self.media_ticket = secrets.token_urlsafe(24) if video_requested else None
         cursor_task = None
-        self.events.put_nowait("已连接 " + self.peer)
+        frame_task = None
+        self.events.put_nowait("已连接 " + remote)
         try:
             if not self.lan and (native or video_requested) and self.remember and token == self.token:
                 paired = secrets.token_urlsafe(24)
@@ -468,14 +496,15 @@ class Share:
                 self.pair_path.write_bytes(hashlib.sha256(paired.encode()).digest())
                 await ws.send_json(dict(paired=paired))
             await self.catalog(ws)
-            if (native or video_requested) and cursor:
-                desktops = [w for w in self.windows.values() if hasattr(w, "cursor_position")]
-                if desktops:
-                    for desktop in desktops:
-                        desktop.cursor_overlay = True
-                    cursor_task = asyncio.create_task(self.stream_cursor(ws))
+            desktops = [w for w in self.windows.values() if hasattr(w, "cursor_position")]
+            if desktops and ((native or video_requested) and cursor or
+                             any(hasattr(w, "cursor_sample") for w in desktops)):
+                for desktop in desktops:
+                    desktop.cursor_overlay = (native or video_requested) and cursor
+                cursor_task = asyncio.create_task(self.stream_cursor(ws))
             async for msg in ws:
-                if msg.type != web.WSMsgType.TEXT or self.done.is_set():
+                if (msg.type != web.WSMsgType.TEXT or self.done.is_set()
+                        or (using_ticket and remote not in self.trusted.entries)):
                     break
                 data = json.loads(msg.data)
                 op = data["op"]
@@ -500,6 +529,9 @@ class Share:
                     self.done.set()
                     break
                 elif op in ("select", "frame"):
+                    if frame_task:
+                        await frame_task
+                        frame_task = None
                     window = self.windows.get(data.get("id"))
                     if op == "select":
                         if window is None:
@@ -549,6 +581,11 @@ class Share:
                         await ws.send_json(dict(paused=True))
                         continue
                     quality = max(30, min(int(data["q"]), 94))
+                    # Keep accepting input while a desktop frame encodes off-thread.
+                    if op == "frame" and window.hwnd < 0:
+                        edge = max(320, min(int(data.get("maxEdge", 1760)), 1760))
+                        frame_task = asyncio.create_task(self.desktop_frame(ws, window, quality, edge))
+                        continue
                     try:
                         edge = max(320, min(int(data.get("maxEdge", 1760)), 1760))
                         jpeg = await window.frame(quality, (edge, min(1440, edge)))
@@ -568,7 +605,7 @@ class Share:
                 elif self.control and not self.paused and self.active and data.get("id")==self.active.id:
                     window = self.active
                     try:
-                        async with window.lock:
+                        async with (contextlib.nullcontext() if window.hwnd < 0 else window.lock):
                             if self.active is window and not self.paused:
                                 if self.protected(window):
                                     await ws.send_json(dict(blocked=True))
@@ -580,6 +617,9 @@ class Share:
             pass
         finally:
             self.media_ticket = None
+            if frame_task:
+                frame_task.cancel()
+                await asyncio.gather(frame_task, return_exceptions=True)
             if cursor_task:
                 cursor_task.cancel()
                 await asyncio.gather(cursor_task, return_exceptions=True)
@@ -595,8 +635,21 @@ class Share:
                 async with active.lock:
                     await active.stop()
             self.connection = None
+            self.controller = None
             self.events.put_nowait("连接已断开")
         return ws
+
+    async def desktop_frame(self, ws, window, quality, edge):
+        try:
+            jpeg = await window.frame(quality, (edge, min(1440, edge)))
+        except (OSError, EOFError, RuntimeError, asyncio.TimeoutError):
+            await self.retire(window)
+            return
+        if self.active is window and not self.done.is_set() and not ws.closed:
+            if self.paused:
+                await ws.send_json(dict(paused=True))
+            else:
+                await ws.send_bytes(jpeg)
 
     async def input(self, window, data):
         if window.hwnd<0:

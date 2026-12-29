@@ -18,7 +18,11 @@
   <p id="empty" hidden></p>
  </div>
 </div>
-<main><div id="surface"><canvas id="image"></canvas><canvas id="ink"></canvas><i id="cursor"></i></div><output id="notice"></output><button id="retry" hidden><i data-lucide="refresh-cw"></i>重新连接</button><button id="unfold" title="展开工具栏" hidden><i data-lucide="chevrons-up"></i></button><small id="protected" hidden>电脑正在操作 · 暂时只读</small></main>
+<main><div id="surface" tabindex="-1"><canvas id="image"></canvas><canvas id="ink"></canvas><i id="cursor"></i></div><output id="notice"></output><button id="retry" hidden><i data-lucide="refresh-cw"></i>重新连接</button><button id="unfold" title="展开工具栏" hidden><i data-lucide="chevrons-up"></i></button><small id="protected" hidden>电脑正在操作 · 暂时只读</small>
+<div id="liveActions">
+ <button id="resume" title="恢复画面" hidden><i data-lucide="play"></i>恢复画面</button>
+ <button id="stopRecord" title="停止录制" aria-label="停止录制" hidden><i data-lucide="square"></i><time>00:00</time></button>
+</div></main>
 <nav id="tools"></nav>
 <aside hidden><div class="line"><b id="caption"></b><button id="close" title="收起"><i data-lucide="x"></i></button></div><section></section></aside>
 </body></html>

@@ -2,10 +2,13 @@
 
 #[cfg(windows)]
 mod capture;
+mod direct;
 #[cfg(windows)]
 mod native_host;
 #[cfg(windows)]
 mod phone;
+mod remote;
+mod remote_input;
 #[cfg(windows)]
 mod rtc_native;
 #[cfg(windows)]
@@ -16,7 +19,7 @@ use eframe::egui::*;
 use serde_json::{json, Value};
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{BufRead, Write},
     sync::mpsc,
     thread,
@@ -123,6 +126,26 @@ fn divider(ui: &mut Ui) {
     ui.painter().rect_filled(rect, 0., LINE);
 }
 
+fn matches_words(value: &str, query: &str) -> bool {
+    let value = value.to_lowercase();
+    query
+        .split_whitespace()
+        .all(|word| value.contains(&word.to_lowercase()))
+}
+
+fn invite_type(link: &str) -> &'static str {
+    let link = link.trim();
+    if link.starts_with("wlrtc:") {
+        "独立穿透"
+    } else if link.starts_with("https://") {
+        "局域网"
+    } else if link.starts_with("http://") {
+        "Tailscale"
+    } else {
+        "未知格式"
+    }
+}
+
 #[derive(Default)]
 struct Panel {
     info: Value,
@@ -140,6 +163,13 @@ struct Panel {
     selected: BTreeMap<i64, String>,
     dialog: String,
     query: String,
+    device_filter: usize,
+    sort_by_ip: bool,
+    pinned: BTreeSet<String>,
+    target_query: String,
+    selected_only: bool,
+    focus_search: bool,
+    focus_invite: bool,
     duration: usize,
     control: bool,
     restore: bool,
@@ -217,6 +247,7 @@ impl Panel {
             }
             if v["info"].is_object() {
                 self.info = v["info"].clone();
+                self.pinned.retain(|ip| self.info["peers"][ip].is_string());
                 if self.info["peers"][&self.peer].is_null() {
                     self.peer.clear();
                 }
@@ -226,6 +257,9 @@ impl Panel {
                 {
                     self.serial.clear();
                 }
+            }
+            if v["trusted"].is_array() {
+                self.info["trusted"] = v["trusted"].clone();
             }
             if v["state"].is_object() {
                 self.state = v["state"].clone();
@@ -240,6 +274,8 @@ impl Panel {
                     .filter_map(|x| Some((x[0].as_i64()?, x[1].as_str()?.to_owned())))
                     .collect();
                 self.selected.retain(|h, n| self.targets.get(h) == Some(n));
+                self.target_query.clear();
+                self.selected_only = false;
                 self.dialog = "pick".into();
             }
             if let Some(link) = v["clipboard"].as_str() {
@@ -460,21 +496,45 @@ impl Panel {
         ui.add_space(19.);
         divider(ui);
         ui.add_space(16.);
-        title(ui, "连接远程设备");
+        ui.horizontal(|ui| {
+            title(ui, "连接远程设备");
+            if self.info["owned"].is_array() && ui.link("从我的设备发起远控").clicked() {
+                self.page = 1;
+            }
+            if !self.invite.trim().is_empty() {
+                sub(ui, invite_type(&self.invite));
+            }
+        });
         ui.add_space(4.);
         ui.horizontal(|ui| {
             let r = ui.add_sized(
-                [ui.available_width() - 140., 44.],
+                [ui.available_width() - 195., 44.],
                 TextEdit::singleline(&mut self.invite)
                     .hint_text("粘贴邀请链接")
+                    .id_salt("invite")
+                    .char_limit(4096)
                     .password(true)
                     .margin(Margin::symmetric(12, 10)),
             );
-            if action(ui, "连接", "ArrowUpRight", true)
-                || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+            if std::mem::take(&mut self.focus_invite) {
+                r.request_focus();
+                r.scroll_to_me(None);
+            }
+            if ui
+                .add_enabled_ui(!self.invite.is_empty(), |ui| tool(ui, "X", "清空邀请"))
+                .inner
             {
-                self.send(json!({"op":"join","link":self.invite}));
                 self.invite.clear();
+                r.request_focus();
+            }
+            let ready = !self.invite.trim().is_empty();
+            let submit = ui
+                .add_enabled_ui(ready, |ui| action(ui, "连接", "ArrowUpRight", true))
+                .inner;
+            if ready && (submit || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))) {
+                self.send(json!({"op":"join","link":self.invite.trim()}));
+                self.invite.clear();
+                self.note = "正在打开远程会话".into();
             }
         });
     }
@@ -532,15 +592,23 @@ impl Panel {
         }
         ui.add_enabled_ui(on(&self.state["connected"]), |ui| {
             ui.horizontal(|ui| {
-                ui.add_sized(
-                    [ui.available_width() - 56., 38.],
+                let draft = ui.add_sized(
+                    [ui.available_width() - 128., 38.],
                     TextEdit::singleline(&mut self.chat)
                         .hint_text("消息")
                         .char_limit(256),
                 );
-                if tool(ui, "Send", "发送消息") {
+                sub(ui, &format!("{}/256", self.chat.chars().count()));
+                let ready = !self.chat.trim().is_empty();
+                let clicked = ui
+                    .add_enabled_ui(ready, |ui| tool(ui, "Send", "发送消息"))
+                    .inner;
+                if ready
+                    && (clicked || (draft.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
+                {
                     self.send(json!({"op":"chat","text":self.chat}));
                     self.chat.clear();
+                    draft.request_focus();
                 }
             });
         });
@@ -555,35 +623,165 @@ const DURATIONS: [(&str, u32); 5] = [
 ];
 
 impl Panel {
+    fn device_rows(&self) -> Vec<(String, String)> {
+        let group = match self.device_filter {
+            1 => Some(&self.info["owned"]),
+            2 => Some(&self.info["trusted"]),
+            _ => None,
+        };
+        let mut rows = Vec::new();
+        if let Some(peers) = self.info["peers"].as_object() {
+            for (ip, value) in peers {
+                let name = text(value);
+                if !matches_words(&format!("{ip} {name}"), &self.query) {
+                    continue;
+                }
+                if let Some(group) = group {
+                    if !group
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item == ip))
+                    {
+                        continue;
+                    }
+                }
+                rows.push((ip.clone(), name.to_owned()));
+            }
+        }
+        rows.sort_by_cached_key(|(ip, name)| {
+            (
+                !self.pinned.contains(ip),
+                if self.sort_by_ip {
+                    String::new()
+                } else {
+                    name.to_lowercase()
+                },
+                ip.parse::<std::net::Ipv4Addr>().ok(),
+            )
+        });
+        rows
+    }
+
     fn devices(&mut self, ui: &mut Ui) {
         title(ui, "我的设备");
         ui.add_space(6.);
-        ui.add_sized(
-            [ui.available_width(), 42.],
-            TextEdit::singleline(&mut self.query)
-                .hint_text("搜索名称或地址")
-                .margin(Margin::symmetric(12, 10)),
-        );
-        if let Some(peers) = self.info["peers"].as_object() {
-            let mut found = 0;
-            for (ip, name) in peers {
-                let name = text(name);
-                if !format!("{ip} {name}")
-                    .to_lowercase()
-                    .contains(&self.query.to_lowercase())
-                {
-                    continue;
-                }
-                found += 1;
+        ui.horizontal(|ui| {
+            ui.add(glyph("Search", MUTED, 18.));
+            let field = ui.add_sized(
+                [ui.available_width() - 54., 42.],
+                TextEdit::singleline(&mut self.query)
+                    .hint_text("搜索名称或地址")
+                    .id_salt("device_search")
+                    .margin(Margin::symmetric(12, 10)),
+            );
+            if std::mem::take(&mut self.focus_search) {
+                field.request_focus();
+                field.scroll_to_me(None);
+            }
+            if ui
+                .add_enabled_ui(!self.query.is_empty(), |ui| tool(ui, "X", "清空搜索"))
+                .inner
+            {
+                self.query.clear();
+                field.request_focus();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.device_filter, 0, "全部");
+            if self.info["owned"].is_array() {
+                ui.selectable_value(&mut self.device_filter, 1, "我的");
+            }
+            if self.info["trusted"].is_array() {
+                ui.selectable_value(&mut self.device_filter, 2, "已信任");
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ComboBox::from_id_salt("device_sort")
+                    .selected_text(if self.sort_by_ip {
+                        "地址升序"
+                    } else {
+                        "名称升序"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.sort_by_ip, false, "名称升序");
+                        ui.selectable_value(&mut self.sort_by_ip, true, "地址升序");
+                    });
+            });
+        });
+        let rows = self.device_rows();
+        if rows.is_empty() {
+            sub(ui, "没有匹配的在线设备");
+        } else {
+            sub(ui, &format!("{} 台设备", rows.len()));
+        }
+        for (ip, name) in &rows {
+            ui.push_id(ip, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(glyph("Monitor", GREEN, 20.));
-                    ui.add_sized(
-                        [ui.available_width() - 292., 44.],
-                        Label::new(name).truncate(),
-                    )
-                    .on_hover_text(name);
-                    sub(ui, ip);
+                    let pinned = self.pinned.contains(ip);
+                    if ui
+                        .add(
+                            Button::image(glyph(
+                                if pinned { "Check" } else { "Plus" },
+                                if pinned { GREEN } else { MUTED },
+                                18.,
+                            ))
+                            .frame(false),
+                        )
+                        .on_hover_text(if pinned {
+                            "取消置顶"
+                        } else {
+                            "本次置顶"
+                        })
+                        .clicked()
+                    {
+                        if pinned {
+                            self.pinned.remove(ip);
+                        } else {
+                            self.pinned.insert(ip.clone());
+                        }
+                    }
+                    ui.allocate_ui_with_layout(
+                        vec2((ui.available_width() - 326.).max(126.), 52.),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.;
+                            ui.add(Label::new(name).truncate()).on_hover_text(name);
+                            sub(ui, ip);
+                        },
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let owned = self.info["owned"]
+                            .as_array()
+                            .is_some_and(|v| v.iter().any(|i| i == ip));
+                        let trusted = self.info["trusted"]
+                            .as_array()
+                            .is_some_and(|v| v.iter().any(|i| i == ip));
+                        if owned
+                            && ui
+                                .add(Button::new(RichText::new("远程控制").color(BG)).fill(GREEN))
+                                .clicked()
+                        {
+                            self.note = format!("正在连接 {name}");
+                            self.send(json!({"op":"control","peer":ip}));
+                        }
+                        if owned
+                            && ui
+                                .add(
+                                    Button::image(glyph(
+                                        "ShieldCheck",
+                                        if trusted { GREEN } else { MUTED },
+                                        19.,
+                                    ))
+                                    .frame(false),
+                                )
+                                .on_hover_text(if trusted {
+                                    "撤销免确认控制"
+                                } else {
+                                    "允许此设备控制本机"
+                                })
+                                .clicked()
+                        {
+                            self.peer = ip.clone();
+                            self.dialog = if trusted { "untrust" } else { "trust" }.into();
+                        }
                         if self.native.is_none() && tool(ui, "Unplug", "撤销配对") {
                             self.peer = ip.clone();
                             self.dialog = "revoke".into();
@@ -594,13 +792,14 @@ impl Panel {
                             self.rtc = false;
                             self.page = 0;
                         }
+                        if tool(ui, "Copy", "复制设备地址") {
+                            ui.ctx().copy_text(ip.clone());
+                            self.note = "已复制设备地址".into();
+                        }
                     });
                 });
                 divider(ui);
-            }
-            if found == 0 {
-                sub(ui, "没有匹配的在线设备");
-            }
+            });
         }
     }
     fn phone(&mut self, ui: &mut Ui) {
@@ -722,20 +921,45 @@ impl Panel {
             ui.set_width(484.);
             let pick=self.dialog=="pick";
             let revoke=self.dialog=="revoke";
+            if self.dialog=="trust"||self.dialog=="untrust"{
+                let grant=self.dialog=="trust";
+                title(ui,if grant{"允许此设备控制本机？"}else{"撤销免确认控制？"});
+                ui.label(format!("{}    {}",text(&self.info["peers"][&self.peer]),self.peer));
+                ui.label(if grant{"个人共享开启期间，该设备可查看完整桌面和操作键鼠，无需再次确认。授权保留至撤销。"}else{"来自该设备的免确认会话将断开。"});
+                ui.horizontal(|ui|{
+                    if ui.button("取消").clicked(){self.dialog.clear();}
+                    if ui.button(if grant{"允许此设备"}else{"撤销"}).clicked(){
+                        self.send(json!({"op":"trust","peer":self.peer,"enabled":grant}));
+                        self.dialog.clear();
+                    }
+                });
+                return;
+            }
             title(ui,if pick{"共享范围"}else if revoke{"撤销配对"}else{"确认共享"});
             if pick{
                 if self.native.is_none()&&on(&self.info["windows"]){ui.checkbox(&mut self.full,"完整桌面和动态窗口列表（含新窗口）");}
                 ui.add_enabled_ui(!self.full,|ui|{
+                    ui.horizontal(|ui|{
+                        ui.add(glyph("Search",MUTED,18.));
+                        ui.add_sized([ui.available_width()-188.,36.],
+                            TextEdit::singleline(&mut self.target_query).hint_text("按窗口标题搜索"));
+                        if tool(ui,"X","清空窗口搜索"){self.target_query.clear();}
+                        ui.toggle_value(&mut self.selected_only, format!("已选 {}",self.selected.len()))
+                            .on_hover_text("仅查看已选窗口");
+                    });
                     ScrollArea::vertical().max_height(328.).show(ui,|ui|{
-                        if self.targets.is_empty(){sub(ui,"没有可用窗口");}
+                        let mut matches = 0;
                         for (id,label) in &self.targets{
                             let mut yes=self.selected.contains_key(id);
+                            if (self.selected_only&&!yes)||!matches_words(label,&self.target_query){continue;}
+                            matches+=1;
                             ui.push_id(id,|ui|{
                                 if ui.add(Checkbox::new(&mut yes,label)).changed(){
                                     if yes{self.selected.insert(*id,label.clone());}else{self.selected.remove(id);}
                                 }
                             });
                         }
+                        if matches==0{sub(ui,"没有匹配的窗口");}
                     });
                 });
             }else if revoke{
@@ -774,6 +998,19 @@ impl Panel {
 impl eframe::App for Panel {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.receive(ctx);
+        if self.dialog.is_empty() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+                self.page = 1;
+                self.focus_search = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
+                self.page = 0;
+                self.focus_invite = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
+                self.send(json!({"op":"refresh"}));
+            }
+        }
         if self.native.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(180));
         }
@@ -800,6 +1037,10 @@ impl eframe::App for Panel {
                         ui,
                         &format!("Tailscale    {}", if ip.is_empty() { "未连接" } else { ip }),
                     );
+                    if !ip.is_empty() && tool(ui, "Copy", "复制本机地址") {
+                        ctx.copy_text(ip.to_owned());
+                        self.note = "已复制本机地址".into();
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if tool(ui, "RefreshCw", "刷新设备") {
                             self.send(json!({"op":"refresh"}));
@@ -816,6 +1057,7 @@ impl eframe::App for Panel {
                 divider(ui);
                 ui.add_space(11.);
                 ScrollArea::vertical()
+                    .id_salt(("panel", self.page))
                     .max_height(ui.available_height() - 54.)
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
@@ -872,7 +1114,66 @@ impl eframe::App for Panel {
     }
 }
 
+#[cfg(test)]
+mod desktop_panel_tests {
+    use super::*;
+
+    fn panel() -> Panel {
+        Panel {
+            info: json!({
+                "peers":{"100.64.0.11":"Alpha PC","100.64.0.3":"Beta 电脑","100.64.0.20":"Desk PC"},
+                "owned":["100.64.0.3","100.64.0.20"],"trusted":["100.64.0.20"]
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn search_combines_words_and_filters() {
+        let mut p = panel();
+        p.query = "  pc   100.64  ".into();
+        assert_eq!(p.device_rows().len(), 2);
+        p.device_filter = 1;
+        assert_eq!(
+            p.device_rows(),
+            vec![("100.64.0.20".to_string(), "Desk PC".to_string())]
+        );
+        p.query = "电脑 beta".into();
+        assert_eq!(p.device_rows().len(), 1);
+        p.device_filter = 2;
+        assert!(p.device_rows().is_empty());
+        assert!(matches_words("Editor   测试", "测 EDIT"));
+    }
+
+    #[test]
+    fn numeric_sort_and_pin_do_not_grant_access() {
+        let mut p = panel();
+        let before = p.info.clone();
+        assert_eq!(p.device_rows()[0].1, "Alpha PC");
+        p.sort_by_ip = true;
+        assert_eq!(p.device_rows()[0].0, "100.64.0.3");
+        p.pinned.insert("100.64.0.11".to_string());
+        assert_eq!(p.device_rows()[0].0, "100.64.0.11");
+        assert_eq!(p.info, before);
+    }
+
+    #[test]
+    fn invitation_label_never_contains_secrets() {
+        for (input, label) in [
+            (" wlrtc:private ", "独立穿透"),
+            ("http://secret", "Tailscale"),
+            ("https://secret", "局域网"),
+            ("private", "未知格式"),
+        ] {
+            assert_eq!(invite_type(input), label);
+        }
+    }
+}
+
 fn main() -> eframe::Result {
+    if std::env::args().any(|arg| arg == "--remote") {
+        return remote::run();
+    }
     let preview = std::env::args().any(|a| a == "--preview");
     #[cfg(not(windows))]
     if !preview && !std::env::args().any(|a| a == "--pipe") {

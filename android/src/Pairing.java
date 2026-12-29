@@ -18,7 +18,8 @@ final class Pairing {
         String host=URI.create(origin).getHost();
         SharedPreferences.Editor edit=prefs.edit();
         if(!name.isEmpty())edit.putString("device.host."+host,name);
-        if(prefs.contains(PREFIX+host))edit.putString("paired.latest",host);
+        if(prefs.contains(PREFIX+host))edit.putString("paired.latest",host)
+            .putLong("device.last."+host,System.currentTimeMillis());
         edit.apply();
     }
     static SecretKey key() throws Exception {
@@ -43,6 +44,11 @@ final class Pairing {
     }
     static String load(SharedPreferences prefs){
         List<String> devices=list(prefs);
+        String startup=prefs.getString("device.startup","");
+        if(!startup.isEmpty()){
+            for(String link:devices)if(startup.equals(URI.create(link).getHost()))return link;
+            return "";
+        }
         return devices.isEmpty()?"":devices.get(0);
     }
     static List<String> list(SharedPreferences prefs){
@@ -60,7 +66,10 @@ final class Pairing {
     }
     static void forget(SharedPreferences prefs,String host){
         SharedPreferences.Editor edit=prefs.edit().remove(PREFIX+host)
-            .remove("device.host."+host).remove("device.name."+host);
+            .remove("device.host."+host).remove("device.name."+host)
+            .remove("device.pin."+host).remove("device.last."+host);
+        if(host.equals(prefs.getString("device.startup","")))
+            edit.remove("device.startup").putBoolean("auto.reconnect",false);
         if(host.equals(prefs.getString("paired.latest","")))edit.remove("paired.latest");
         String legacy=decrypt(prefs.getString("paired",""));
         if(!legacy.isEmpty()&&host.equals(URI.create(legacy).getHost()))edit.remove("paired");

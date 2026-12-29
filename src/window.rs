@@ -159,7 +159,12 @@ impl Target {
     pub fn mouse(&mut self, mask: i32, x: i32, y: i32) -> Result<()> {
         let kind = mask & 7;
         if kind == 0 {
-            self.mouse = inside(x, y, self.width, self.height);
+            if let Some(point) = inside(x, y, self.width, self.height) {
+                self.mouse = Some(point);
+            } else {
+                self.cancel_drag();
+                self.mouse = None;
+            }
         }
         let Some(point) = self.mouse else {
             return Ok(());
@@ -174,7 +179,10 @@ impl Target {
                 dest = self.held;
                 ensure!(ScreenToClient(dest, &mut pos) != 0, "invalid child");
             } else {
-                for _ in 0..16 {
+                // Always convert for the final destination, even in deeply
+                // nested controls. Never post parent coordinates to a child.
+                let mut remaining = 128;
+                loop {
                     pos = screen;
                     ensure!(ScreenToClient(dest, &mut pos) != 0, "invalid child");
                     let child = ChildWindowFromPointEx(
@@ -185,6 +193,8 @@ impl Target {
                     if child.is_null() || child == dest {
                         break;
                     }
+                    ensure!(remaining > 0, "invalid child chain");
+                    remaining -= 1;
                     dest = child;
                 }
             }
@@ -199,12 +209,15 @@ impl Target {
                 (1, 2) => self.post(dest, WM_RBUTTONDOWN, 2, packed(pos)),
                 (2, 2) => self.post(dest, WM_RBUTTONUP, 0, packed(pos)),
                 (1, 1) => {
-                    self.focus = dest;
-                    self.held = dest;
-                    if button(dest) {
+                    if !self.held.is_null() {
                         return Ok(());
                     }
-                    self.post(dest, WM_LBUTTONDOWN, 1, packed(pos))
+                    if !button(dest) {
+                        self.post(dest, WM_LBUTTONDOWN, 1, packed(pos))?;
+                    }
+                    self.focus = dest;
+                    self.held = dest;
+                    Ok(())
                 }
                 (2, 1) if !self.held.is_null() => {
                     self.held = null_mut();
@@ -252,6 +265,22 @@ impl Target {
         }
     }
 
+    fn cancel_drag(&mut self) {
+        let held = std::mem::replace(&mut self.held, null_mut());
+        if held.is_null() || button(held) {
+            return;
+        }
+        // Ending a pipe while an Edit control holds capture must not leave
+        // subsequent local mouse movement extending the remote selection.
+        if let Some(mut pos) = self.mouse {
+            unsafe {
+                if ClientToScreen(self.hwnd, &mut pos) != 0 && ScreenToClient(held, &mut pos) != 0 {
+                    let _ = self.post(held, WM_LBUTTONUP, 0, packed(pos));
+                }
+            }
+        }
+    }
+
     pub fn nav(&self, vk: usize) -> Result<()> {
         if matches!(vk, 33..=40 | 46) {
             self.post(self.focus, WM_KEYDOWN, vk, 1)?;
@@ -293,6 +322,7 @@ impl Target {
 
 impl Drop for Target {
     fn drop(&mut self) {
+        self.cancel_drag();
         unsafe {
             if GetPropW(self.hwnd, self.tag.as_ptr()) as usize == std::process::id() as usize {
                 RemovePropW(self.hwnd, self.tag.as_ptr());
